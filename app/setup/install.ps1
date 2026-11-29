@@ -103,7 +103,10 @@ if ($CreateDesktopShortcut) {
 if ($WithLivelyAutomation) {
     New-Item -ItemType Directory -Force "$InstallDir\scripts" | Out-Null
     Copy-Item (Join-Path $AppRoot "extras\lively-automation\screensaver.ahk") "$InstallDir\scripts\screensaver.ahk" -Force
-    $ahkExe = Get-Command AutoHotkey64.exe, AutoHotkey.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    $ahkExe = Get-Command AutoHotkey64_UIA.exe, AutoHotkey64.exe, AutoHotkey.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    if (-not $ahkExe -and (Test-Path "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64_UIA.exe")) {
+        $ahkExe = "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64_UIA.exe"
+    }
     if (-not $ahkExe -and (Test-Path "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64.exe")) {
         $ahkExe = "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64.exe"
     }

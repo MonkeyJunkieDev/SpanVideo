@@ -1,7 +1,9 @@
 ﻿#Requires AutoHotkey v2.0
 #NoTrayIcon
 #SingleInstance Ignore   ; started at sign-in + by the "Lively Hotkeys watchdog" scheduled task every 10 min; extra starts just exit.
-                         ; To reload after editing: AutoHotkey64.exe /restart "<this file>"
+                         ; To reload after editing: AutoHotkey64_UIA.exe /restart "<this file>"
+#UseHook true
+InstallKeybdHook true, true
 
 ; Lively wallpaper hotkeys + folder sync (rewritten 27 Nov 2026)
 ;   Win+Home         screensaver
@@ -75,8 +77,10 @@ SetTimer LightsWatch, 500     ; lights follow ANY manual wallpaper change within
 ; after sleep/hibernate MSI's lighting service can put its own lighting back: re-apply ours 30 s after waking
 OnMessage 0x218, OnPowerEvent
 OnPowerEvent(wParam, lParam, msg, hwnd) {
-    if (wParam = 0x7 || wParam = 0x12)      ; PBT_APMRESUMESUSPEND / PBT_APMRESUMEAUTOMATIC
+    if (wParam = 0x7 || wParam = 0x12) {    ; PBT_APMRESUMESUSPEND / PBT_APMRESUMEAUTOMATIC
+        InstallKeybdHook true, true
         SetTimer () => LightsFromCurrent(), -30000
+    }
 }
 SetTimer GameWatch, 3000
 Cli("app --play true")   ; in case the script was restarted while a game had paused everything
@@ -453,16 +457,18 @@ NextTurn(names) {
     return ""
 }
 
-RotateMyWallpapers() {
+RotateMyWallpapers(force := false) {
     global Switching
     static lastGame := ""
     if Switching || ScreensaverRunning()
         return
-    ; while a game runs: no wallpaper changes, no layout restarts, don't relaunch Lively
-    g := GameRunning()
-    if (g != "") {
-        lastGame := g
-        return
+    ; while a game runs: skip automatic rotation (manual Win+PgUp forces switch)
+    if !force {
+        g := GameRunning()
+        if (g != "") {
+            lastGame := g
+            return
+        }
     }
     lastGame := ""
     EnsureLively()
@@ -647,33 +653,37 @@ ShowBanner(msg) {
 
 ; ---------- hotkeys ----------
 WaitKeysUp() {
-    KeyWait "LWin"
-    KeyWait "RWin"
-    KeyWait "Shift"
-    KeyWait "Home"
-    Sleep 400
+    KeyWait "LWin", "T2"
+    KeyWait "RWin", "T2"
+    KeyWait "LShift", "T2"
+    KeyWait "RShift", "T2"
+    KeyWait "Home", "T2"
+    Sleep 350
 }
 
-#PgUp:: {
-    RotateMyWallpapers()
+$#PgUp:: {
+    Log("hotkey: Win+PgUp -> next wallpaper + auto-switch ON")
     SetTimer RotateMyWallpapers, 600000
     ShowBanner("Wallpaper rotation: ON (next video)")
+    RotateMyWallpapers(true)
 }
 
-#PgDn:: {
+$#PgDn:: {
+    Log("hotkey: Win+PgDn -> auto-switch OFF")
     SetTimer RotateMyWallpapers, 0
     ShowBanner("Wallpaper rotation: OFF")
 }
 
-#Home:: {
+$#Home:: {
+    Log("hotkey: Win+Home -> screensaver")
     WaitKeysUp()
     Cli("screensaver --show true")
 }
 
-
-; Win+Shift+Home: sleep (not hibernate). Waits for the keys to be released so they don't wake it straight back up.
-#+Home:: {
+; Win+Shift+Home: sleep (not hibernate). Waits for keys to be released so they don't wake it straight back up.
+$#+Home:: {
+    Log("hotkey: Win+Shift+Home -> sleep (S3)")
     WaitKeysUp()
-    Sleep 600
+    Sleep 400
     DllCall("PowrProf\SetSuspendState", "Int", 0, "Int", 0, "Int", 0)
 }
