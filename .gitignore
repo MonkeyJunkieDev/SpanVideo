@@ -1,0 +1,26 @@
+# Local config and secrets (never commit)
+app/engine/config.json
+app/engine/config.local.json
+app/engine/layout.json
+app/engine/framing.json
+app/engine/render_all.log
+app/engine/Ready/
+app/engine/AI-fill/*_extend.png
+app/engine/AI-fill/*_filled.*
+app/engine/AI-fill/kit.json
+app/engine/pattern_spanned.png
+app/engine/preview_*.png
+
+# Compiled binaries and local caches/logs
+*.dll
+*.exe
+*.log
+*.old
+__pycache__/
+*.pyc
+app/extras/rgb-sync/rgb-colours.json
+app/extras/rgb-sync/rgb-last.txt
+app/extras/rgb-sync/rgb-request.txt
+app/extras/rgb-sync/rgb-palettes.json
+app/extras/rgb-sync/known-videos.txt
+app/extras/rgb-sync/OpenRGB/

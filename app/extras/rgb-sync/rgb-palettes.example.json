@@ -1,0 +1,19 @@
+{
+  "example-sunset-car.mp4": {
+    "title": "example-sunset-car",
+    "palette": [
+      { "hex": "ff6e14", "share": 0.60 },
+      { "hex": "28a0ff", "share": 0.40 }
+    ],
+    "strength": 8
+  },
+  "example-forest-spirit.mp4": {
+    "title": "example-forest-spirit",
+    "palette": [
+      { "hex": "40e090", "share": 0.55 },
+      { "hex": "20a8ff", "share": 0.30 },
+      { "hex": "b0ff60", "share": 0.15 }
+    ],
+    "strength": 7
+  }
+}

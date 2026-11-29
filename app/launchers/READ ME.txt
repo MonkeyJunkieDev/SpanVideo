@@ -1,0 +1,16 @@
+SpanVideo Editor (aligned multi-monitor span wallpapers)
+
+Folders in Lively Wallpapers:
+  Originals    Your stockpile: save every new download here. Not played directly.
+  CustomSpan   What Lively plays in Span mode.
+  Archive      Retired wallpapers.
+
+Adding a new wallpaper:
+  1. Save it in Originals.
+  2. Double-click "2 - Render all new from Originals.cmd" (or drag it onto launcher 1).
+  3. To frame the subject, add AI backdrops, or calibrate monitors, double-click
+     "5 - Visual framing picker.cmd" to open the SpanVideo Studio desktop app!
+
+Changed your monitors (added, removed, rotated, resized, or moved them)?
+  Set the new arrangement in Windows Display Settings, open "5 - Visual framing picker.cmd"
+  -> Monitors & Calibration tab (or double-click "3 - Redo everything after a monitor change.cmd").
