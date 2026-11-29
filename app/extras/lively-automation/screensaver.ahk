@@ -4,6 +4,7 @@
                          ; To reload after editing: AutoHotkey64_UIA.exe /restart "<this file>"
 #UseHook true
 InstallKeybdHook true, true
+InstallMouseHook true, true
 
 ; Lively wallpaper hotkeys + folder sync (rewritten 27 Nov 2026)
 ;   Win+Home         screensaver
@@ -47,6 +48,10 @@ KnownFile   := SuiteDir "\rgb\known-videos.txt"
 SettingsFile := LivelyDir "\Settings.json"
 LivelyAppId := "shell:AppsFolder\12030rocksdanister.LivelyWallpaper_97hta09mmv6hy!App"
 Switching := false
+ManualScreensaverActive := false
+SSMouseX := 0
+SSMouseY := 0
+SSStartTick := 0
 
 Pending := Map()      ; video name -> tick when import was started
 LastSize := Map()     ; video name -> size seen at previous check (to wait for copies to finish)
@@ -77,8 +82,12 @@ SetTimer LightsWatch, 500     ; lights follow ANY manual wallpaper change within
 ; after sleep/hibernate MSI's lighting service can put its own lighting back: re-apply ours 30 s after waking
 OnMessage 0x218, OnPowerEvent
 OnPowerEvent(wParam, lParam, msg, hwnd) {
+    global ManualScreensaverActive
     if (wParam = 0x7 || wParam = 0x12) {    ; PBT_APMRESUMESUSPEND / PBT_APMRESUMEAUTOMATIC
+        ManualScreensaverActive := false
+        SetTimer ScreensaverDismissWatch, 0
         InstallKeybdHook true, true
+        InstallMouseHook true, true
         SetTimer () => LightsFromCurrent(), -30000
     }
 }
@@ -674,16 +683,71 @@ $#PgDn:: {
     ShowBanner("Wallpaper rotation: OFF")
 }
 
+StopScreensaverNow(why := "input") {
+    global ManualScreensaverActive
+    ManualScreensaverActive := false
+    SetTimer ScreensaverDismissWatch, 0
+    Cli("screensaver --show false")
+    Log("screensaver dismissed (" why ")")
+}
+
+ArmScreensaverWatch() {
+    global ManualScreensaverActive, SSMouseX, SSMouseY, SSStartTick
+    if !ManualScreensaverActive
+        return
+    CoordMode "Mouse", "Screen"
+    MouseGetPos &SSMouseX, &SSMouseY
+    SSStartTick := A_TickCount
+    SetTimer ScreensaverDismissWatch, 100
+}
+
+ScreensaverDismissWatch() {
+    global ManualScreensaverActive, SSMouseX, SSMouseY, SSStartTick
+    if !ManualScreensaverActive {
+        SetTimer ScreensaverDismissWatch, 0
+        return
+    }
+    active := ScreensaverRunning()
+    if (!active && (A_TickCount - SSStartTick > 3000)) {
+        ; Lively already dismissed it cleanly on its own
+        ManualScreensaverActive := false
+        SetTimer ScreensaverDismissWatch, 0
+        return
+    }
+    CoordMode "Mouse", "Screen"
+    MouseGetPos &mx, &my
+    moved := (Abs(mx - SSMouseX) > 15 || Abs(my - SSMouseY) > 15)
+    if (moved || A_TimeIdlePhysical < 200) {
+        StopScreensaverNow(moved ? "mouse move" : "key/click")
+    }
+}
+
 $#Home:: {
+    global ManualScreensaverActive
+    if (ManualScreensaverActive || ScreensaverRunning()) {
+        StopScreensaverNow("Win+Home toggle")
+        return
+    }
     Log("hotkey: Win+Home -> screensaver")
     WaitKeysUp()
+    try WinActivate "ahk_class Progman"
+    Sleep 100
+    ManualScreensaverActive := true
     Cli("screensaver --show true")
+    SetTimer ArmScreensaverWatch, -1200
 }
 
 ; Win+Shift+Home: sleep (not hibernate). Waits for keys to be released so they don't wake it straight back up.
 $#+Home:: {
+    global ManualScreensaverActive
+    ManualScreensaverActive := false
+    SetTimer ScreensaverDismissWatch, 0
     Log("hotkey: Win+Shift+Home -> sleep (S3)")
     WaitKeysUp()
     Sleep 400
     DllCall("PowrProf\SetSuspendState", "Int", 0, "Int", 0, "Int", 0)
 }
+
+#HotIf ManualScreensaverActive
+~Escape:: StopScreensaverNow("Esc")
+#HotIf
