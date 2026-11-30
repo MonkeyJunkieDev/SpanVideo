@@ -48,10 +48,12 @@ KnownFile   := SuiteDir "\rgb\known-videos.txt"
 SettingsFile := LivelyDir "\Settings.json"
 LivelyAppId := "shell:AppsFolder\12030rocksdanister.LivelyWallpaper_97hta09mmv6hy!App"
 Switching := false
-ManualScreensaverActive := false
+ScreensaverActive := false
+SSWatchArmed := false
 SSMouseX := 0
 SSMouseY := 0
 SSStartTick := 0
+SSStopTick := 0
 
 Pending := Map()      ; video name -> tick when import was started
 LastSize := Map()     ; video name -> size seen at previous check (to wait for copies to finish)
@@ -82,9 +84,12 @@ SetTimer LightsWatch, 500     ; lights follow ANY manual wallpaper change within
 ; after sleep/hibernate MSI's lighting service can put its own lighting back: re-apply ours 30 s after waking
 OnMessage 0x218, OnPowerEvent
 OnPowerEvent(wParam, lParam, msg, hwnd) {
-    global ManualScreensaverActive
+    global ScreensaverActive, SSWatchArmed, SSStopTick
     if (wParam = 0x7 || wParam = 0x12) {    ; PBT_APMRESUMESUSPEND / PBT_APMRESUMEAUTOMATIC
-        ManualScreensaverActive := false
+        ScreensaverActive := false
+        SSWatchArmed := false
+        SSStopTick := A_TickCount
+        SetTimer ArmScreensaverWatch, 0
         SetTimer ScreensaverDismissWatch, 0
         InstallKeybdHook true, true
         InstallMouseHook true, true
@@ -92,6 +97,7 @@ OnPowerEvent(wParam, lParam, msg, hwnd) {
     }
 }
 SetTimer GameWatch, 3000
+SetTimer ScreensaverAutoGuard, 250
 Cli("app --play true")   ; in case the script was restarted while a game had paused everything
 SyncLibrary()
 
@@ -684,33 +690,55 @@ $#PgDn:: {
 }
 
 StopScreensaverNow(why := "input") {
-    global ManualScreensaverActive
-    ManualScreensaverActive := false
+    global ScreensaverActive, SSWatchArmed, SSStopTick
+    ScreensaverActive := false
+    SSWatchArmed := false
+    SSStopTick := A_TickCount
+    SetTimer ArmScreensaverWatch, 0
     SetTimer ScreensaverDismissWatch, 0
     Cli("screensaver --show false")
     Log("screensaver dismissed (" why ")")
 }
 
 ArmScreensaverWatch() {
-    global ManualScreensaverActive, SSMouseX, SSMouseY, SSStartTick
-    if !ManualScreensaverActive
+    global ScreensaverActive, SSWatchArmed, SSMouseX, SSMouseY, SSStartTick
+    if !ScreensaverActive
         return
     CoordMode "Mouse", "Screen"
     MouseGetPos &SSMouseX, &SSMouseY
     SSStartTick := A_TickCount
+    SSWatchArmed := true
     SetTimer ScreensaverDismissWatch, 100
 }
 
+ScreensaverAutoGuard() {
+    global ScreensaverActive, SSWatchArmed, SSStartTick, SSStopTick
+    if (A_TickCount - SSStopTick < 2500)
+        return
+    active := ScreensaverRunning()
+    if (active && !ScreensaverActive) {
+        ScreensaverActive := true
+        SSWatchArmed := false
+        Log("screensaver detected (auto-arming dismiss watcher)")
+        SetTimer ArmScreensaverWatch, -1200
+    } else if (!active && ScreensaverActive && SSWatchArmed && (A_TickCount - SSStartTick > 3000)) {
+        ScreensaverActive := false
+        SSWatchArmed := false
+        SetTimer ScreensaverDismissWatch, 0
+    }
+}
+
 ScreensaverDismissWatch() {
-    global ManualScreensaverActive, SSMouseX, SSMouseY, SSStartTick
-    if !ManualScreensaverActive {
+    global ScreensaverActive, SSWatchArmed, SSMouseX, SSMouseY, SSStartTick
+    if !ScreensaverActive {
         SetTimer ScreensaverDismissWatch, 0
         return
     }
     active := ScreensaverRunning()
-    if (!active && (A_TickCount - SSStartTick > 3000)) {
+    if (!active && SSWatchArmed && (A_TickCount - SSStartTick > 3000)) {
         ; Lively already dismissed it cleanly on its own
-        ManualScreensaverActive := false
+        ScreensaverActive := false
+        SSWatchArmed := false
         SetTimer ScreensaverDismissWatch, 0
         return
     }
@@ -723,8 +751,8 @@ ScreensaverDismissWatch() {
 }
 
 $#Home:: {
-    global ManualScreensaverActive
-    if (ManualScreensaverActive || ScreensaverRunning()) {
+    global ScreensaverActive, SSWatchArmed
+    if (ScreensaverActive || ScreensaverRunning()) {
         StopScreensaverNow("Win+Home toggle")
         return
     }
@@ -732,15 +760,19 @@ $#Home:: {
     WaitKeysUp()
     try WinActivate "ahk_class Progman"
     Sleep 100
-    ManualScreensaverActive := true
+    ScreensaverActive := true
+    SSWatchArmed := false
     Cli("screensaver --show true")
     SetTimer ArmScreensaverWatch, -1200
 }
 
 ; Win+Shift+Home: sleep (not hibernate). Waits for keys to be released so they don't wake it straight back up.
 $#+Home:: {
-    global ManualScreensaverActive
-    ManualScreensaverActive := false
+    global ScreensaverActive, SSWatchArmed, SSStopTick
+    ScreensaverActive := false
+    SSWatchArmed := false
+    SSStopTick := A_TickCount
+    SetTimer ArmScreensaverWatch, 0
     SetTimer ScreensaverDismissWatch, 0
     Log("hotkey: Win+Shift+Home -> sleep (S3)")
     WaitKeysUp()
@@ -748,6 +780,6 @@ $#+Home:: {
     DllCall("PowrProf\SetSuspendState", "Int", 0, "Int", 0, "Int", 0)
 }
 
-#HotIf ManualScreensaverActive
+#HotIf ScreensaverActive
 ~Escape:: StopScreensaverNow("Esc")
 #HotIf
