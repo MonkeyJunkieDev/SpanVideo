@@ -9,11 +9,11 @@ InstallMouseHook true, true
 ; Lively wallpaper hotkeys + folder sync (rewritten 27 Nov 2026)
 ;   Win+Home         screensaver
 ;   Win+Shift+Home   put the PC to sleep (S3: RAM stays powered, wakes in seconds)
-;   Win+PgUp         next video now + auto-change every 10 min (on by default)
+;   Win+PgUp         next video now + auto-change every 30 min (on by default)
 ; PC lights follow the wallpaper: fans + RAM = its main colour, AIO pump = its second colour (rgb-sync.ps1)
 ;   Win+PgDn         auto-change off
 ; Simplified 29 Nov 2026: EVERYTHING spans across all screens.
-;   Rotation: every video wallpaper in Lively's library, shuffled (each once per round), one every 10 min, always in span layout.
+;   Rotation: every video wallpaper in Lively's library, shuffled (each once per round), one every 30 min, always in span layout.
 ;   "CustomSpan" folder (Lively Wallpapers\CustomSpan) = the physically aligned renders made by the SpanVideo editor
 ;   (Lively Wallpapers\SpanVideo). Drop a video there -> imported into Lively once; delete it there -> its library entry goes.
 ;   Videos you add in the Lively app yourself are rotated too and never removed by the script.
@@ -56,6 +56,8 @@ SSStartTick := 0
 SSStopTick := 0
 LastAudioTick := 0
 AudioHeldAwake := false
+LivelyClosedForGame := false
+LivelyStartTick := A_TickCount
 
 Pending := Map()      ; video name -> tick when import was started
 LastSize := Map()     ; video name -> size seen at previous check (to wait for copies to finish)
@@ -78,7 +80,7 @@ if (A_Args.Length && A_Args[1] = "rotate-once") {   ; test hook: run one rotatio
     RotateMyWallpapers()
     ExitApp
 }
-SetTimer RotateMyWallpapers, 600000
+SetTimer RotateMyWallpapers, 1800000
 SetTimer SyncLibrary, 15000
 SetTimer () => LightsFromCurrent(), -45000   ; match the PC lights to the current wallpaper once MSI Center has finished starting
 global LastLightsKey := ""
@@ -104,23 +106,43 @@ OnPowerEvent(wParam, lParam, msg, hwnd) {
 SetTimer GameWatch, 3000
 SetTimer ScreensaverAutoGuard, 2000
 SetTimer AudioKeepAwake, 15000
+SetTimer DailyLivelyRefresh, 900000
 Cli("app --play true")   ; in case the script was restarted while a game had paused everything
 SyncLibrary()
 
-; Games: freeze ALL screens while a game (or anything truly fullscreen) runs, resume when it's gone.
-; Lively's own pausing is per screen (it also pauses the main screen under any maximized window, e.g. Chrome),
-; so the all-screens freeze is done here with Lively's play/pause command.
+; Games: close Lively cleanly during real games to free 100% of RAM & VRAM, or pause for brief fullscreen apps.
 GameWatch() {
-    static paused := false
+    global LivelyClosedForGame
+    static paused := false, realHits := 0, clearHits := 0
+    real := IsRealGameRunning()
+    if (real != "") {
+        clearHits := 0
+        realHits += 1
+        if (!LivelyClosedForGame && realHits >= 2) {
+            paused := false
+            SuspendLivelyForGame(real)
+        }
+        return
+    }
+    realHits := 0
+    if LivelyClosedForGame {
+        clearHits += 1
+        if (clearHits >= 2) {
+            clearHits := 0
+            ResumeLivelyAfterGame()
+        }
+        return
+    }
+    clearHits := 0
     g := GameRunning()
     if (g != "" && !paused) {
         Cli("app --play false", true)
         paused := true
-        Log("game running (" g ") - all wallpapers frozen")
+        Log("fullscreen app (" g ") - wallpapers paused")
     } else if (g = "" && paused) {
         Cli("app --play true", true)
         paused := false
-        Log("game closed - wallpapers playing again")
+        Log("fullscreen ended - wallpapers playing again")
     }
 }
 
@@ -232,7 +254,6 @@ AudioKeepAwake() {
 }
 
 ; Returns the name of a running game (or fullscreen app), "" if none.
-; Games = apps you gave a Pause/Kill rule in Lively (Settings > Performance > app rules), plus anything fullscreen on any screen.
 GameRunning() {
     global LivelyDir
     if ScreensaverRunning()
@@ -248,9 +269,9 @@ GameRunning() {
     }
     try {
         hwnd := WinExist("A")
-        ; ignore the desktop, taskbar, Explorer and Lively's own wallpaper/screensaver players (they are "fullscreen" too)
+        ; ignore the desktop, taskbar, Explorer, Windows overlays, and Lively's own players
         if hwnd && !(WinGetClass(hwnd) ~= "^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd)$")
-            && !(WinGetProcessName(hwnd) ~= "i)^(explorer|mpv|Lively.*)\.(exe|scr)$")
+            && !(WinGetProcessName(hwnd) ~= "i)^(explorer|mpv|Lively.*|SnippingTool|ScreenClippingHost|LockApp|SearchHost|ShellExperienceHost|StartMenuExperienceHost)\.(exe|scr)$")
             && !InStr(WinGetProcessPath(hwnd), "LivelyWallpaper") {
             WinGetPos &x, &y, &w, &h, hwnd
             Loop MonitorGetCount() {
@@ -261,6 +282,134 @@ GameRunning() {
         }
     }
     return ""
+}
+
+; Detects real games (AppRules, game library paths like Steam/Epic/Xbox/Games, or unknown non-media fullscreen apps >15s — catches Adrenalin launches).
+IsRealGameRunning() {
+    global LivelyDir
+    static unknownExe := "", unknownSince := 0
+    if ScreensaverRunning() {
+        unknownExe := ""
+        return ""
+    }
+    try {
+        txt := FileRead(LivelyDir "\AppRules.json", "UTF-8")
+        pos := 1
+        while pos := RegExMatch(txt, 's)"AppName"\s*:\s*"([^"]+)"\s*,\s*"Rule"\s*:\s*(\d)', &m, pos) {
+            if (m[2] != "1" && ProcessExist(m[1] ".exe")) {
+                unknownExe := ""
+                return m[1]
+            }
+            pos += m.Len
+        }
+    }
+    try {
+        hwnd := WinExist("A")
+        if hwnd && !(WinGetClass(hwnd) ~= "^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd)$") {
+            pname := WinGetProcessName(hwnd)
+            ppath := ""
+            try ppath := WinGetProcessPath(hwnd)
+            if !(pname ~= "i)^(explorer|mpv|Lively.*|SnippingTool|ScreenClippingHost|LockApp|SearchHost|ShellExperienceHost|StartMenuExperienceHost)\.(exe|scr)$")
+                && !InStr(ppath, "LivelyWallpaper") {
+                isFull := false
+                WinGetPos &x, &y, &w, &h, hwnd
+                Loop MonitorGetCount() {
+                    MonitorGet A_Index, &l, &t, &r, &b
+                    if (x <= l && y <= t && x + w >= r && y + h >= b) {
+                        isFull := true
+                        break
+                    }
+                }
+                if isFull {
+                    if RegExMatch(ppath, "i)\\(steamapps|Epic Games|XboxGames|GOG Galaxy|EA Games|Ubisoft|Riot Games|Battle\.net|Games)\\") {
+                        unknownExe := ""
+                        return pname
+                    }
+                    nonGame := "i)^(chrome|msedge|firefox|brave|opera|vlc|mpv|Stremio|Zoom|ms-teams|Teams|Discord|Spotify|Antigravity|Code|ApplicationFrameHost|RadeonSoftware|Taskmgr|mstsc)\.exe$"
+                    if !(pname ~= nonGame) {
+                        if (unknownExe != pname) {
+                            unknownExe := pname
+                            unknownSince := A_TickCount
+                        } else if (A_TickCount - unknownSince >= 15000) {
+                            return pname
+                        }
+                        return ""
+                    }
+                }
+            }
+        }
+    }
+    unknownExe := ""
+    return ""
+}
+
+CloseLivelyClean() {
+    Loop 10 {
+        if !ProcessExist("Lively.exe")
+            break
+        ProcessClose "Lively.exe"
+        Sleep 150
+    }
+    Loop 8 {
+        if !ProcessExist("mpv.exe")
+            break
+        ProcessClose "mpv.exe"
+        Sleep 100
+    }
+}
+
+SuspendLivelyForGame(why) {
+    global LivelyClosedForGame
+    LivelyClosedForGame := true
+    CloseLivelyClean()
+    Log("real game running (" why ") - closed Lively to free RAM/VRAM")
+}
+
+ResumeLivelyAfterGame() {
+    global LivelyClosedForGame, LivelyAppId, LivelyStartTick, Switching
+    Switching := true
+    try {
+        LivelyClosedForGame := false
+        Run 'explorer.exe "' LivelyAppId '"'
+        ProcessWait "Lively.exe", 30
+        WaitLivelyReady()
+        Cli("app --showApp false", true)
+        LivelyStartTick := A_TickCount
+        LightsFromCurrent()
+        Log("game closed - restarted Lively cleanly")
+    } finally {
+        Switching := false
+    }
+}
+
+RestartLivelyClean(why) {
+    global LivelyAppId, LivelyStartTick, Switching
+    if Switching
+        return
+    Switching := true
+    try {
+        CloseLivelyClean()
+        Sleep 400
+        Run 'explorer.exe "' LivelyAppId '"'
+        ProcessWait "Lively.exe", 30
+        WaitLivelyReady()
+        Cli("app --showApp false", true)
+        LivelyStartTick := A_TickCount
+        LightsFromCurrent()
+        Log(why)
+    } finally {
+        Switching := false
+    }
+}
+
+DailyLivelyRefresh() {
+    global LivelyStartTick, Switching, LivelyClosedForGame, ScreensaverActive
+    if Switching || LivelyClosedForGame || ScreensaverActive || ScreensaverRunning()
+        return
+    if (GameRunning() != "" || AnyAudioOutputPlaying())
+        return
+    if (A_TickCount - LivelyStartTick >= 86400000)
+        RestartLivelyClean("daily 24h VRAM/RAM refresh")
 }
 
 ; Start Lively if it isn't running (e.g. it crashed or was closed). Returns true if it had to start it.
@@ -396,9 +545,9 @@ RemovePackage(dir, why) {
 ; ---------- folder sync ----------
 SyncLibrary() {
     global WallpaperFolder, TmpDir, Pending, Known
-    global Switching
+    global Switching, LivelyClosedForGame
     static busy := false
-    if busy || Switching || ScreensaverRunning() || GameRunning() != ""
+    if busy || Switching || LivelyClosedForGame || ScreensaverRunning() || GameRunning() != ""
         return
     busy := true
     try {
@@ -539,9 +688,9 @@ NextTurn(names) {
 }
 
 RotateMyWallpapers(force := false) {
-    global Switching
+    global Switching, LivelyClosedForGame
     static lastGame := ""
-    if Switching || ScreensaverRunning()
+    if Switching || LivelyClosedForGame || ScreensaverRunning()
         return
     ; while a game runs: skip automatic rotation (manual Win+PgUp forces switch)
     if !force {
@@ -569,8 +718,8 @@ RotateMyWallpapers(force := false) {
 ; Lively sometimes leaves the previous wallpaper's mpv player running after a switch (hidden, but it still
 ; decodes video). Close any mpv whose video folder is not one of the wallpapers Lively says is active.
 CloseStrayPlayers() {
-    global Switching
-    if Switching || ScreensaverRunning()
+    global Switching, LivelyClosedForGame
+    if Switching || LivelyClosedForGame || ScreensaverRunning()
         return
     act := ActivePackages()
     if (act.Count = 0)
@@ -662,8 +811,10 @@ LightsKey() {
     return k
 }
 LightsWatch() {
-    global LastLightsKey, LayoutFile
+    global LastLightsKey, LayoutFile, LivelyClosedForGame
     static lastMtime := ""
+    if LivelyClosedForGame
+        return
     try mt := FileGetTime(LayoutFile, "M")
     catch
         return
@@ -743,9 +894,9 @@ WaitKeysUp() {
 }
 
 $#PgUp:: {
-    Log("hotkey: Win+PgUp -> next wallpaper + auto-switch ON")
-    SetTimer RotateMyWallpapers, 600000
-    ShowBanner("Wallpaper rotation: ON (next video)")
+    Log("hotkey: Win+PgUp -> next wallpaper + auto-switch ON (30 min)")
+    SetTimer RotateMyWallpapers, 1800000
+    ShowBanner("Wallpaper rotation: ON (next video, 30 min)")
     RotateMyWallpapers(true)
 }
 
@@ -778,7 +929,9 @@ ArmScreensaverWatch() {
 }
 
 ScreensaverAutoGuard() {
-    global ScreensaverActive, SSWatchArmed, SSStartTick, SSStopTick
+    global ScreensaverActive, SSWatchArmed, SSStartTick, SSStopTick, LivelyClosedForGame, Switching
+    if LivelyClosedForGame || Switching
+        return
     if (A_TickCount - SSStopTick < 2500)
         return
     active := ScreensaverRunning()

@@ -141,7 +141,7 @@ For example: buying a 27"/32" horizontal main monitor and rotating your old hori
 
 ### Goal 8: Optional Add-Ons (`app\extras\`)
 
-* **Lively Automation (`app\extras\lively-automation`):** Installs an AutoHotkey v2 script (`screensaver.ahk`) for automatic 10-minute wallpaper rotation, auto-syncing new files in `CustomSpan`, pausing wallpapers automatically during fullscreen games/apps, active screensaver protection, and hotkeys (`Win+Home` screensaver, `Win+Shift+Home` sleep, `Win+PgUp` next + rotation ON, `Win+PgDn` rotation OFF). See [lively-automation README](app/extras/lively-automation/README.md).
+* **Lively Automation (`app\extras\lively-automation`):** Installs an AutoHotkey v2 script (`screensaver.ahk`) for automatic 30-minute wallpaper rotation, auto-syncing new files in `CustomSpan`, freeing Lively RAM/VRAM automatically while real games run (plus daily 24h VRAM refresh), audio-playback screensaver prevention, and hotkeys (`Win+Home` screensaver, `Win+Shift+Home` sleep, `Win+PgUp` next + rotation ON, `Win+PgDn` rotation OFF). See [lively-automation README](app/extras/lively-automation/README.md).
 * **Wallpaper-Synced PC RGB (`app\extras\rgb-sync`):** Extracts your primary subject colour and secondary palette colours from the active wallpaper (weighted dynamically to your Main monitor in `layout.json`) and syncs G.Skill RAM + NuPhy Kick75 Side Light to the primary colour, and MSI Mystic Light Fans/AIO + NuPhy Kick75 Backlight to the secondary colours. See [rgb-sync README](app/extras/rgb-sync/README.md).
 
 ---
