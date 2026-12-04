@@ -416,7 +416,11 @@ def src_graph(p, fill, inp="0:v", out="src"):
         dt = "Y" if padT else big
         db = f"({mh}-Y)" if (PH - vh - padT) > 0 else big
         expr = f"255*clip(min(min({dl},{dr}),min({dt},{db}))/{F:.2f},0,1)"
-        return (f"[1:v]scale={kw}:{kh}:flags=lanczos,crop={PW}:{PH}:{ox}:{oy},setsar=1,format=yuv420p[{out}bg];"
+        if ox < 0 or oy < 0 or ox + PW > kw or oy + PH > kh:
+            bg_filt = f"[1:v]scale={PW}:{PH}:flags=lanczos:force_original_aspect_ratio=increase,crop={PW}:{PH},setsar=1,format=yuv420p[{out}bg];"
+        else:
+            bg_filt = f"[1:v]scale={kw}:{kh}:flags=lanczos,crop={PW}:{PH}:{ox}:{oy},setsar=1,format=yuv420p[{out}bg];"
+        return (bg_filt +
                 f"color=c=black:s={mw}x{mh}:d=1,format=gray,geq=lum='{expr}',scale={vw}:{vh}:flags=bicubic,"
                 f"loop=loop=-1:size=1[{out}mk];"
                 f"[{inp}]format=yuva420p[{out}v];[{out}v][{out}mk]alphamerge[{out}va];"
