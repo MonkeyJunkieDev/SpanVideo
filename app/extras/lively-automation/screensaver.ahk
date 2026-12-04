@@ -54,6 +54,8 @@ SSMouseX := 0
 SSMouseY := 0
 SSStartTick := 0
 SSStopTick := 0
+LastAudioTick := 0
+AudioHeldAwake := false
 
 Pending := Map()      ; video name -> tick when import was started
 LastSize := Map()     ; video name -> size seen at previous check (to wait for copies to finish)
@@ -84,11 +86,14 @@ SetTimer LightsWatch, 500     ; lights follow ANY manual wallpaper change within
 ; after sleep/hibernate MSI's lighting service can put its own lighting back: re-apply ours 30 s after waking
 OnMessage 0x218, OnPowerEvent
 OnPowerEvent(wParam, lParam, msg, hwnd) {
-    global ScreensaverActive, SSWatchArmed, SSStopTick
+    global ScreensaverActive, SSWatchArmed, SSStopTick, LastAudioTick, AudioHeldAwake
     if (wParam = 0x7 || wParam = 0x12) {    ; PBT_APMRESUMESUSPEND / PBT_APMRESUMEAUTOMATIC
         ScreensaverActive := false
         SSWatchArmed := false
         SSStopTick := A_TickCount
+        LastAudioTick := 0
+        AudioHeldAwake := false
+        DllCall("kernel32\SetThreadExecutionState", "UInt", 0x80000000)
         SetTimer ArmScreensaverWatch, 0
         SetTimer ScreensaverDismissWatch, 0
         InstallKeybdHook true, true
@@ -97,7 +102,8 @@ OnPowerEvent(wParam, lParam, msg, hwnd) {
     }
 }
 SetTimer GameWatch, 3000
-SetTimer ScreensaverAutoGuard, 250
+SetTimer ScreensaverAutoGuard, 2000
+SetTimer AudioKeepAwake, 15000
 Cli("app --play true")   ; in case the script was restarted while a game had paused everything
 SyncLibrary()
 
@@ -146,23 +152,83 @@ Log(msg) {
 
 ; Returns true while Windows or Lively's screensaver is active (prevents rotation / stray-player cleanup from killing the screensaver's mpv).
 ScreensaverRunning() {
+    static livelyPid := 0, lastPidCheck := 0
     running := 0
     try DllCall("user32\SystemParametersInfoW", "UInt", 0x0072, "UInt", 0, "Int*", &running, "UInt", 0) ; SPI_GETSCREENSAVERRUNNING
     if running
         return true
-    if ProcessExist("Lively.scr")
-        return true
+    now := A_TickCount
+    if (!livelyPid || (now - lastPidCheck > 10000)) {
+        livelyPid := ProcessExist("Lively.exe")
+        lastPidCheck := now
+    }
     ; Also catch Lively screensaver started via Win+Home (fullscreen Lively.exe overlay/blank window)
-    try {
-        for hwnd in WinGetList("ahk_exe Lively.exe") {
-            if !DllCall("user32\IsWindowVisible", "Ptr", hwnd)
-                continue
-            WinGetPos &x, &y, &w, &h, hwnd
-            if (w >= A_ScreenWidth && h >= A_ScreenHeight)
-                return true
+    if livelyPid {
+        try {
+            for hwnd in WinGetList("ahk_pid " livelyPid) {
+                if !DllCall("user32\IsWindowVisible", "Ptr", hwnd)
+                    continue
+                WinGetPos &x, &y, &w, &h, hwnd
+                if (w >= A_ScreenWidth && h >= A_ScreenHeight)
+                    return true
+            }
         }
     }
     return false
+}
+
+; App-agnostic check: returns true if ANY active Windows audio output device is playing sound (Zoom/Teams, browser, media player, etc.).
+AnyAudioOutputPlaying() {
+    static CLSID_MMDeviceEnumerator := "{BCDE0395-E52F-467C-8E3D-C4579291692E}"
+    static IID_IMMDeviceEnumerator  := "{A95664D2-9614-4F35-A746-DE8DB63617E6}"
+    static IID_IAudioMeterInfo      := "{C02216F6-8C67-4B5B-9D00-D008E73E0064}"
+    static guidMeter := 0
+    if !guidMeter {
+        guidMeter := Buffer(16)
+        DllCall("ole32\CLSIDFromString", "WStr", IID_IAudioMeterInfo, "Ptr", guidMeter)
+    }
+    try {
+        enum := ComObject(CLSID_MMDeviceEnumerator, IID_IMMDeviceEnumerator)
+        ComCall(3, enum, "UInt", 0, "UInt", 1, "Ptr*", &collPtr := 0) ; EnumAudioEndpoints(eRender=0, DEVICE_STATE_ACTIVE=1)
+        coll := ComValue(13, collPtr)
+        ComCall(3, coll, "UInt*", &count := 0)
+        Loop count {
+            ComCall(4, coll, "UInt", A_Index - 1, "Ptr*", &devPtr := 0)
+            dev := ComValue(13, devPtr)
+            meterPtr := 0
+            try ComCall(3, dev, "Ptr", guidMeter, "UInt", 23, "Ptr", 0, "Ptr*", &meterPtr)
+            if meterPtr {
+                meter := ComValue(13, meterPtr)
+                peak := 0.0
+                try ComCall(3, meter, "Float*", &peak)
+                if (peak > 0.0005)
+                    return true
+            }
+        }
+    }
+    return false
+}
+
+AudioKeepAwake() {
+    global ScreensaverActive, LastAudioTick, AudioHeldAwake
+    if (ScreensaverActive || ScreensaverRunning()) {
+        if AudioHeldAwake {
+            DllCall("kernel32\SetThreadExecutionState", "UInt", 0x80000000) ; ES_CONTINUOUS
+            AudioHeldAwake := false
+        }
+        return
+    }
+    if AnyAudioOutputPlaying()
+        LastAudioTick := A_TickCount ? A_TickCount : 1
+    if (LastAudioTick > 0 && (A_TickCount - LastAudioTick < 60000)) {
+        DllCall("kernel32\SetThreadExecutionState", "UInt", 0x80000003) ; ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        AudioHeldAwake := true
+        if (A_TimeIdle > 30000)
+            Send("{vkE8}")
+    } else if AudioHeldAwake {
+        DllCall("kernel32\SetThreadExecutionState", "UInt", 0x80000000) ; ES_CONTINUOUS
+        AudioHeldAwake := false
+    }
 }
 
 ; Returns the name of a running game (or fullscreen app), "" if none.
@@ -768,10 +834,15 @@ $#Home:: {
 
 ; Win+Shift+Home: sleep (not hibernate). Waits for keys to be released so they don't wake it straight back up.
 $#+Home:: {
-    global ScreensaverActive, SSWatchArmed, SSStopTick
+    global ScreensaverActive, SSWatchArmed, SSStopTick, LastAudioTick, AudioHeldAwake
     ScreensaverActive := false
     SSWatchArmed := false
     SSStopTick := A_TickCount
+    LastAudioTick := 0
+    if AudioHeldAwake {
+        DllCall("kernel32\SetThreadExecutionState", "UInt", 0x80000000)
+        AudioHeldAwake := false
+    }
     SetTimer ArmScreensaverWatch, 0
     SetTimer ScreensaverDismissWatch, 0
     Log("hotkey: Win+Shift+Home -> sleep (S3)")
