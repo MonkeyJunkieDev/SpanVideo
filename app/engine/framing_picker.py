@@ -11,7 +11,9 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -310,9 +312,11 @@ HTML = r"""<!doctype html>
               <span>2. Upload Filled PNG</span>
               <input id="aiUploadInput" type="file" accept="image/*" style="display:none" onchange="uploadAiFilled(this)">
             </label>
-            <button class="good" onclick="generateAiOne()">Generate via BYOK API</button>
-            <button onclick="generateAiAll()">Regenerate All AI Backdrops</button>
-            <button class="good" onclick="applyAiFills()">Apply AI Fills to Lively</button>
+            <button class="good" onclick="generateAiOne(false)">Generate This Wallpaper (BYOK)</button>
+            <button class="good" onclick="generateAiOne(true)">Generate &amp; Render This Wallpaper</button>
+            <button class="primary" onclick="renderAiOne()">Render This Wallpaper</button>
+            <button onclick="generateAiAll()">Regenerate All AI</button>
+            <button onclick="applyAiFills()">Re-render All AI</button>
           </div>
           <textarea id="aiPrompt" rows="2" style="width:100%;font-family:inherit;"></textarea>
           <div class="grid2">
@@ -329,7 +333,7 @@ HTML = r"""<!doctype html>
 
         <div class="card">
           <h2>BYOK Image API Settings (Optional)</h2>
-          <p>Stored strictly on your PC (<code>config.json</code> / gitignored <code>config.local.json</code>). Leave Provider on <code>Manual</code> if you prefer uploading images yourself for free.</p>
+          <p>Stored strictly on your PC (<code>config.json</code> / gitignored <code>config.local.json</code>). Leave Provider on <code>Manual</code> if you prefer uploading images yourself for free. Gemini BYOK image generation requires pay-as-you-go billing in Google AI Studio (free tier has 0 image quota).</p>
           <div class="row">
             <div class="ctrl">
               <label>Provider</label>
@@ -341,13 +345,20 @@ HTML = r"""<!doctype html>
             </div>
             <div class="ctrl">
               <label>Model</label>
-              <input id="aiModel" type="text" placeholder="gemini-2.5-flash-image" style="width:220px;">
+              <input id="aiModel" type="text" list="aiModelList" placeholder="gemini-2.5-flash-image" style="width:220px;">
+              <datalist id="aiModelList">
+                <option value="gemini-2.5-flash-image"></option>
+                <option value="gemini-3.1-flash-image"></option>
+                <option value="gemini-3-pro-image"></option>
+                <option value="gpt-image-1"></option>
+              </datalist>
             </div>
             <div class="ctrl">
               <label>API Key</label>
               <input id="aiKey" type="password" placeholder="Paste key to set/replace" style="width:240px;">
             </div>
             <button class="primary" onclick="saveAiSettings()">Save AI Settings</button>
+            <button onclick="testAiSettings()">Test Key &amp; Model</button>
           </div>
         </div>
       </div>
@@ -511,9 +522,13 @@ function syncAiConfigUI() {
 
 function onProviderChange() {
   const p = document.getElementById('aiProvider').value;
-  const def = (STATE.config.default_models || {})[p] || '';
+  const defs = STATE.config.default_models || {};
+  const def = defs[p] || '';
   const m = document.getElementById('aiModel');
-  if (!m.value && def) m.value = def;
+  const cur = m.value.trim();
+  const knownDefs = Object.values(defs);
+  if ((!cur || knownDefs.includes(cur)) && def) m.value = def;
+  else if (p === 'none' && knownDefs.includes(cur)) m.value = '';
 }
 
 function renderList() {
@@ -695,7 +710,11 @@ function drawAll() {
   const padB = Math.max(0, Math.max(...crops.map(c => c.cy + c.ch)) - STATE.vh);
   const hint = document.getElementById('overflowHint');
   if (padL + padT + padR + padB > 4) {
-    hint.innerHTML = `<span class="warn-pill">Extends past source edge (${STATE.mode} fill active)</span>`;
+    if (STATE.mode === 'ai' && !(STATE.cur && STATE.cur.has_ai)) {
+      hint.innerHTML = `<span class="warn-pill">No AI fill yet &mdash; renders mirror fallback until generated in AI Backdrops</span>`;
+    } else {
+      hint.innerHTML = `<span class="warn-pill">Extends past source edge (${STATE.mode} fill active)</span>`;
+    }
   } else {
     hint.innerHTML = `<span class="ok-pill">100% inside source video (no fill needed)</span>`;
   }
@@ -943,16 +962,47 @@ async function saveAiSettings() {
   else { setStatus(data.message, 'ok'); await refreshAll(); }
 }
 
-async function generateAiOne() {
+async function testAiSettings() {
+  setStatus('Testing AI API key and model...');
+  const payload = {
+    ai_provider: document.getElementById('aiProvider').value,
+    ai_model: document.getElementById('aiModel').value.trim(),
+    ai_api_key: document.getElementById('aiKey').value.trim(),
+  };
+  const { ok, data } = await postJson('/api/ai/test', payload);
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Test failed'), 'err');
+  else setStatus(data.message, 'ok');
+}
+
+async function generateAiOne(alsoRender) {
   if (!STATE.cur) return;
-  setStatus(`Calling BYOK AI API for ${STATE.cur.name}... (may take 15-45s)`);
+  setStatus(alsoRender
+    ? `Generating AI backdrop & rendering ${STATE.cur.name}... (may take 30-90s)`
+    : `Calling BYOK AI API for ${STATE.cur.name}... (may take 15-45s)`);
   const { ok, data } = await postJson('/api/ai/generate', {
     name: STATE.cur.name,
     main_window: `${STATE.x0.toFixed(4)},${STATE.y0.toFixed(4)},${STATE.w.toFixed(4)}`,
     prompt: document.getElementById('aiPrompt').value,
+    render: !!alsoRender,
   });
   if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
   else { setStatus(data.message, 'ok'); await refreshAll(); loadAiPreviewForCurrent(); }
+}
+
+async function renderAiOne() {
+  if (!STATE.cur) return;
+  setStatus(`Rendering ${STATE.cur.name} with AI backdrop to CustomSpan...`);
+  const { ok, data } = await postJson('/api/render', {
+    name: STATE.cur.name,
+    mode: 'ai',
+    main_window: `${STATE.x0.toFixed(4)},${STATE.y0.toFixed(4)},${STATE.w.toFixed(4)}`,
+  });
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else {
+    const kind = (data.message || '').includes('mirror fallback') ? 'err' : 'ok';
+    setStatus(data.message || 'Done!', kind);
+    await refreshAll();
+  }
 }
 
 async function generateAiAll() {
@@ -1201,6 +1251,9 @@ class Handler(BaseHTTPRequestHandler):
                 if r.returncode != 0:
                     self._send_json({"ok": False, "error": (r.stderr or r.stdout)[-400:]}, 500)
                     return
+                if body.get("mode") == "ai" and sv.ai_backdrop(name) is None:
+                    self._send_json({"ok": True, "message": f"Rendered {name}_span.mp4 using mirror fallback (no _filled.png yet — open AI Backdrops tab to generate or upload one)."})
+                    return
                 self._send_json({"ok": True, "message": f"Rendered {name}_span.mp4 to CustomSpan! Lively imports within ~15s."})
                 return
 
@@ -1254,6 +1307,47 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "message": f"Saved AI settings (provider: {prov})."})
                 return
 
+            if u.path == "/api/ai/test":
+                cfg = sv.load_config()
+                prov = (body.get("ai_provider") or cfg.get("ai_provider") or "none").strip().lower()
+                if prov not in ("gemini", "openai"):
+                    self._send_json({"ok": False, "error": "Select Google Gemini or OpenAI provider first."}, 400)
+                    return
+                mdl = (body.get("ai_model") or cfg.get("ai_model") or aifill.DEFAULT_MODELS[prov]).strip()
+                key = (body.get("ai_api_key") or cfg.get("ai_api_key") or "").strip()
+                if not key:
+                    self._send_json({"ok": False, "error": f"No API key provided or saved for '{prov}'."}, 400)
+                    return
+                try:
+                    if prov == "gemini":
+                        test_url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(mdl, safe='')}?key={urllib.parse.quote(key, safe='')}"
+                        req = urllib.request.Request(test_url, headers={"User-Agent": "SpanVideo-Studio"})
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            resp.read()
+                        self._send_json({
+                            "ok": True,
+                            "message": f"Connected! Gemini model '{mdl}' is valid. (Note: Gemini image generation requires billing enabled in Google AI Studio; free tier has 0 image quota.)"
+                        })
+                    else:
+                        test_url = f"https://api.openai.com/v1/models/{urllib.parse.quote(mdl, safe='')}"
+                        req = urllib.request.Request(test_url, headers={"Authorization": f"Bearer {key}", "User-Agent": "SpanVideo-Studio"})
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            resp.read()
+                        self._send_json({"ok": True, "message": f"Connected! OpenAI model '{mdl}' is valid and ready."})
+                except urllib.error.HTTPError as e:
+                    err = e.read().decode("utf-8", "ignore").replace(key, "<REDACTED>")
+                    if prov == "gemini" and e.code == 404:
+                        self._send_json({"ok": False, "error": f"Gemini model '{mdl}' not found (404). Try 'gemini-2.5-flash-image' or 'gemini-3.1-flash-image'."}, 400)
+                    elif prov == "openai" and e.code == 404:
+                        self._send_json({"ok": False, "error": f"OpenAI model '{mdl}' not found (404). Try 'gpt-image-1'."}, 400)
+                    elif e.code in (400, 401, 403):
+                        self._send_json({"ok": False, "error": f"API key rejected (HTTP {e.code}): {err[:220]}"}, 400)
+                    else:
+                        self._send_json({"ok": False, "error": f"API test failed (HTTP {e.code}): {err[:220]}"}, 400)
+                except Exception as e:
+                    self._send_json({"ok": False, "error": f"API test failed: {str(e).replace(key, '<REDACTED>')}"}, 500)
+                return
+
             if u.path == "/api/ai/template":
                 name = os.path.basename(body.get("name", ""))
                 mwin = body.get("main_window")
@@ -1291,7 +1385,22 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 name = os.path.basename(body.get("name", ""))
                 mwin = body.get("main_window")
+                if mwin and find_video_path(name):
+                    fr = load_framing()
+                    fr[name] = {
+                        "main_window": mwin,
+                        "fill": "ai",
+                        "fallback": fr.get(name, {}).get("fallback", "mirror"),
+                    }
+                    save_framing(fr)
                 out, entry = aifill.generate_ai_backdrop(name, prompt=prompt, main_window=mwin)
+                if body.get("render"):
+                    r = run_render_ps1(["-Redo", "-Only", name])
+                    if r.returncode != 0:
+                        self._send_json({"ok": False, "error": f"Generated {os.path.basename(out)}, but render failed: {(r.stderr or r.stdout)[-300:]}"}, 500)
+                        return
+                    self._send_json({"ok": True, "message": f"Generated {os.path.basename(out)} ({entry['kit_w']}x{entry['kit_h']}) and rendered {name}_span.mp4 to CustomSpan!"})
+                    return
                 self._send_json({"ok": True, "message": f"Generated {os.path.basename(out)} ({entry['kit_w']}x{entry['kit_h']})."})
                 return
 

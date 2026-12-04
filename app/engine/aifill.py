@@ -157,8 +157,21 @@ def _call_gemini(extend_path, prompt, model, api_key):
         with urllib.request.urlopen(req, timeout=180) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        err = e.read().decode("utf-8", "ignore")
-        raise RuntimeError(f"Gemini API HTTP {e.code}: {err[:400]}") from e
+        err = e.read().decode("utf-8", "ignore").replace(api_key, "<REDACTED>")
+        if e.code == 429 and ("limit: 0" in err or "free_tier" in err):
+            raise RuntimeError(
+                "Gemini API HTTP 429: Your Google AI Studio key is on the Free Tier (image generation quota = 0). "
+                "Enable pay-as-you-go billing in Google AI Studio (https://aistudio.google.com) to use BYOK image generation, "
+                "OR use the Free Manual workflow (1. Export Template -> paste into Gemini/ChatGPT web -> 2. Upload Filled PNG)."
+            ) from None
+        if e.code == 404:
+            raise RuntimeError(
+                f"Gemini API HTTP 404: Model '{model}' was not found. "
+                "Try 'gemini-2.5-flash-image' or 'gemini-3.1-flash-image'."
+            ) from None
+        raise RuntimeError(f"Gemini API HTTP {e.code}: {err[:400]}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Gemini API network error: {str(e.reason).replace(api_key, '<REDACTED>')}") from None
 
     for cand in data.get("candidates", []):
         for part in cand.get("content", {}).get("parts", []):
