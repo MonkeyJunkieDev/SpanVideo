@@ -473,8 +473,9 @@ def stitch_graph(p, fps, fill):
     # colour source could get ahead after a seek and give an all-black first frame)
     g = [src_graph(p, fill), "[src]split=" + str(n + 1) + "".join(f"[s{i}]" for i in range(n)) + "[sbg]"]
     for i, c in enumerate(p["crops"]):
+        sharp = ",cas=0.25" if c["upscale"] > 1.05 else ""
         g.append(f"[s{i}]crop={max(2, round(c['cw']))}:{max(2, round(c['ch']))}:{round(c['cx'])}:{round(c['cy'])},"
-                 f"scale={c['ow']}:{c['oh']}:flags=lanczos,setsar=1[m{i}]")
+                 f"scale={c['ow']}:{c['oh']}:flags=lanczos{sharp},setsar=1[m{i}]")
     W, H = p["out"]
     # setsar=1 matters: without it the canvas inherits a stretched pixel shape from the 16x16 step, the file
     # says 16:9 instead of the desktop's shape, and Lively draws it shifted (black notches on the side screen)
@@ -597,9 +598,12 @@ def cmd_render(a):
         ratio = (p["out"][0] * p["out"][1]) / float(vw * vh)
         mbps = (LAST_BITRATE / 1e6 or 15) * 0.9 * ratio
         br = f"{max(6, min(80, round(mbps)))}M"
-        print(f"Bitrate {br} (source {LAST_BITRATE/1e6:.1f} Mbps)")
+        print(f"Bitrate CQP18 (source {LAST_BITRATE/1e6:.1f} Mbps)")
+        amf_rc = ["-rc", "cqp", "-qp_i", "18", "-qp_p", "18"]
+    else:
+        amf_rc = ["-rc", "vbr_peak", "-b:v", br, "-maxrate", br]
     opts = {
-        "hevc_amf": ["-c:v", "hevc_amf", "-quality", "quality", "-rc", "vbr_peak", "-b:v", br, "-maxrate", br],
+        "hevc_amf": ["-c:v", "hevc_amf", "-quality", "quality", *amf_rc],
         "hevc_nvenc": ["-c:v", "hevc_nvenc", "-preset", "p6", "-rc", "vbr", "-b:v", br, "-maxrate", br],
         "libx265": ["-c:v", "libx265", "-preset", "medium", "-crf", str(a.crf)],
     }
@@ -692,9 +696,9 @@ def main():
         q.add_argument("--zoom", type=float, default=1.0, help="extra zoom, e.g. 1.1")
         q.add_argument("--shift-x", type=float, default=0.0, help="move the video right (mm on the desk)")
         q.add_argument("--shift-y", type=float, default=0.0, help="move the video down (mm on the desk)")
-        q.add_argument("--scale", default="auto",
-                       help="output size factor. auto (default) = match the source's real detail, so Lively "
-                            "decodes no more pixels than the original video; 1 = full desktop resolution")
+        q.add_argument("--scale", default="1",
+                       help="output size factor. 1 (default) = full native desktop resolution; auto = match the source's "
+                            "real detail so Lively decodes no more pixels than the original")
         q.add_argument("--fill", default="black", help="colour for areas with no video, or 'blur'")
         q.add_argument("--main-window", help="subject framing 'x0,y0,w': the main screen shows this part of the "
                                              "source (fractions). Saved per video in framing.json")
@@ -707,7 +711,7 @@ def main():
     r = sub.add_parser("render", help="render the spanned video"); r.add_argument("video"); place(r)
     r.add_argument("--encoder", default="auto", choices=["auto", "hevc_amf", "hevc_nvenc", "libx265"])
     r.add_argument("--bitrate", default="auto", help="GPU encoder bitrate, e.g. 20M (auto = based on the source)")
-    r.add_argument("--crf", type=int, default=20, help="libx265 quality (lower = better)")
+    r.add_argument("--crf", type=int, default=17, help="libx265 quality (lower = better)")
     r.add_argument("--duration", type=float, help="only render the first N seconds (testing)")
     r.set_defaults(f=cmd_render)
 

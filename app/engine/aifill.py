@@ -127,7 +127,7 @@ def _normalize_filled_image(raw_bytes, out_path, kw, kh):
         os.close(fd)
         subprocess.run([
             ff, "-hide_banner", "-loglevel", "error", "-y", "-i", tmp_in,
-            "-vf", f"scale={kw}:{kh}:flags=lanczos", "-frames:v", "1", "-update", "1", out_path
+            "-vf", f"scale={kw}:{kh}:flags=lanczos,cas=0.35", "-frames:v", "1", "-update", "1", out_path
         ], check=True)
     finally:
         if os.path.isfile(tmp_in):

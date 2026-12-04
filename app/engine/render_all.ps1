@@ -49,7 +49,7 @@ foreach ($v in $todo) {
   $tmp  = Join-Path $tmpdir $name
   Write-Host "[$i/$($todo.Count)] $($v.Name) ..."
   $errLog = Join-Path $tmpdir ($v.BaseName + ".err.log")
-  & python $py render $v.FullName --out $tmp > $errLog 2>&1
+  & python -B $py render $v.FullName --out $tmp > $errLog 2>&1
   if ($LASTEXITCODE -eq 0 -and (Test-Path $tmp)) {
     Remove-Item $errLog -Force -ErrorAction SilentlyContinue
     $done += $name; Say "ok   $($v.Name)"
