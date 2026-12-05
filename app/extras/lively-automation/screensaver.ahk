@@ -661,39 +661,88 @@ Shuffle(arr) {
     return arr
 }
 
-; Shuffle bag: every library video comes up once per round in random order; then a new random round starts.
-; Deleted videos are skipped, new ones join from the next round.
-NextTurn(names) {
-    static bag := [], last := ""
-    have := Map()
-    for name in names
-        have[name] := true
-    Loop 2 {
-        while (bag.Length > 0) {
-            k := bag.Pop()
-            if have.Has(k) {
-                last := k
-                return k
-            }
-        }
-        for k in have
-            bag.Push(k)
-        Shuffle(bag)
-        ; don't repeat the last turn straight after a new round starts
-        if (bag.Length > 1 && bag[bag.Length] = last) {
-            t := bag[1], bag[1] := bag[bag.Length], bag[bag.Length] := t
-        }
+CurrentVideoName() {
+    for dir in ActivePackages() {
+        try txt := FileRead(dir "\LivelyInfo.json", "UTF-8")
+        catch
+            continue
+        if RegExMatch(txt, '"FileName"\s*:\s*"([^"]*)"', &m) && IsVideo(m[1])
+            return m[1]
     }
     return ""
 }
 
+InRecent(recent, name) {
+    for r in recent
+        if (r = name)
+            return true
+    return false
+}
+
+; Shuffle bag: every library video comes up once per round in random order; then a new random round starts.
+; Avoids repeating the current wallpaper or last few recent wallpapers when possible.
+NextTurn(names, curName := "") {
+    static bag := [], recent := []
+    if (curName != "" && (recent.Length = 0 || recent[recent.Length] != curName))
+        recent.Push(curName)
+    have := Map()
+    for name in names
+        have[name] := true
+    chosen := ""
+    Loop 2 {
+        deferred := ""
+        while (bag.Length > 0) {
+            k := bag.Pop()
+            if !have.Has(k)
+                continue
+            if (k = curName && names.Length > 1 && bag.Length > 0 && deferred = "") {
+                deferred := k
+                continue
+            }
+            if (deferred != "")
+                bag.InsertAt(1, deferred)
+            chosen := k
+            break
+        }
+        if (chosen = "" && deferred != "" && have.Has(deferred))
+            chosen := deferred
+        if (chosen != "")
+            break
+        for k in have
+            bag.Push(k)
+        Shuffle(bag)
+        ; don't repeat the current or last few turns straight after a new round starts
+        if (bag.Length > 1) {
+            top := bag[bag.Length]
+            if (top = curName || InRecent(recent, top)) {
+                Loop bag.Length - 1 {
+                    cand := bag[A_Index]
+                    if (cand != curName && !InRecent(recent, cand)) {
+                        bag[A_Index] := top
+                        bag[bag.Length] := cand
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if (chosen != "") {
+        recent.Push(chosen)
+        maxRec := names.Length > 1 ? Min(5, names.Length - 1) : 1
+        while (recent.Length > maxRec)
+            recent.RemoveAt(1)
+    }
+    return chosen
+}
+
 RotateMyWallpapers(force := false) {
-    global Switching, LivelyClosedForGame
+    global Switching, LivelyClosedForGame, ScreensaverActive, SSWatchArmed, SSStopTick
     static lastGame := ""
-    if Switching || LivelyClosedForGame || ScreensaverRunning()
+    if Switching || LivelyClosedForGame
         return
-    ; while a game runs: skip automatic rotation (manual Win+PgUp forces switch)
-    if !force {
+    wasSS := ScreensaverActive || ScreensaverRunning()
+    ; while a game runs (outside screensaver): skip automatic rotation (manual Win+PgUp forces switch)
+    if !force && !wasSS {
         g := GameRunning()
         if (g != "") {
             lastGame := g
@@ -702,14 +751,43 @@ RotateMyWallpapers(force := false) {
     }
     lastGame := ""
     EnsureLively()
-    name := NextTurn(LibraryVideos())
+    name := NextTurn(LibraryVideos(), CurrentVideoName())
     if (name = "")
         return
-    Log("rotate -> span: " name)
     pkg := FindPackage(name)
     if (pkg = "")
         return
     SetArrangement(1)   ; always span (only restarts Lively if something switched it to per-screen)
+    if wasSS {
+        Switching := true
+        try {
+            SetTimer ArmScreensaverWatch, 0
+            SetTimer ScreensaverDismissWatch, 0
+            SSWatchArmed := false
+            Log("rotate (screensaver) -> span: " name)
+            LightsForPackage(pkg)
+            Cli("screensaver --show false", true)
+            Sleep 400
+            Cli('setwp --file "' pkg '"', true)
+            Sleep 1500
+            if (A_TimeIdlePhysical < 2500) {
+                ScreensaverActive := false
+                SSStopTick := A_TickCount
+                Log("user input during screensaver rotate - staying awake")
+                return
+            }
+            try WinActivate "ahk_class Progman"
+            Sleep 100
+            ScreensaverActive := true
+            SSWatchArmed := false
+            Cli("screensaver --show true")
+            SetTimer ArmScreensaverWatch, -1500
+        } finally {
+            Switching := false
+        }
+        return
+    }
+    Log("rotate -> span: " name)
     LightsForPackage(pkg)   ; sync lights immediately as the new wallpaper starts (zero delay!)
     SetTimer CloseStrayPlayers, -20000
     Cli('setwp --file "' pkg '"')
