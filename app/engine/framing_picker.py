@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-SpanVideo Studio (stdlib-only, zero dependencies).
-Local web UI for framing wallpapers, managing AI gap-fill backdrops (manual or BYOK API),
-calibrating multi-monitor layouts (including mixed monitor sizes), and rendering to Lively.
+SpanWallpaper Studio (stdlib-only, zero dependencies).
+Unified local web UI for framing static photo & video wallpapers, managing AI gap-fill backdrops,
+calibrating multi-monitor layouts, and rendering to Windows Span / Lively Wallpaper.
 """
 import argparse
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -21,26 +23,470 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import aifill
 import spanvideo as sv
+import video_engine as ve
+
+SUITE_DIR = os.path.dirname(HERE)
+RGB_DIR = os.path.join(SUITE_DIR, "rgb")
 
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".wmv", ".m4v")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
 META_CACHE = {}
+PHOTO_META_CACHE = {}
 
 
 def get_dirs():
     cfg = sv.load_config()
-    return cfg["library_dir"], cfg["originals_dir"], cfg["custom_span_dir"], cfg["archive_dir"]
+    return cfg["library_dir"], cfg["videos_originals_dir"], cfg["videos_spanned_dir"], cfg["archive_dir"]
 
 
-def load_framing():
+def get_static_dir():
+    cfg = sv.load_config()
+    sdir = (cfg.get("static_photos_dir") or "").strip()
+    if sdir and os.path.isdir(sdir):
+        return sdir
+    return cfg["photos_originals_dir"]
+
+
+def get_videos_dir():
+    cfg = sv.load_config()
+    vdir = (cfg.get("videos_dir") or "").strip()
+    if vdir and os.path.isdir(vdir):
+        return vdir
+    return cfg["videos_originals_dir"]
+
+
+def is_default_photos_dir(folder):
+    orig = sv.load_config().get("photos_originals_dir") or ""
+    if not folder or not orig:
+        return True
+    return os.path.normcase(os.path.abspath(folder)) == os.path.normcase(os.path.abspath(orig))
+
+
+def is_lively_videos_dir(folder):
+    orig_dir = sv.load_config().get("videos_originals_dir") or ""
+    if not folder or not orig_dir:
+        return True
+    return os.path.normcase(os.path.abspath(folder)) == os.path.normcase(os.path.abspath(orig_dir))
+
+
+def video_output_dir(folder=None):
+    fdir = (folder or get_videos_dir()).strip()
+    if is_lively_videos_dir(fdir):
+        return sv.load_config()["videos_spanned_dir"]
+    return os.path.join(fdir, "Spanned")
+
+
+def video_framing_path(folder=None):
+    fdir = (folder or get_videos_dir()).strip()
+    return os.path.join(video_output_dir(fdir), "framing.json")
+
+
+def static_spanned_dir(folder):
+    if not folder:
+        return ""
+    if is_default_photos_dir(folder):
+        return sv.load_config()["photos_spanned_dir"]
+    return os.path.join(folder, "Spanned")
+
+
+def static_framing_path(folder):
+    sp = static_spanned_dir(folder)
+    return os.path.join(sp, "framing-static.json") if sp else ""
+
+
+def load_static_framing(folder):
+    fp = static_framing_path(folder)
+    if not fp:
+        return {}
     try:
-        with open(sv.FRAMING, encoding="utf-8") as f:
-            return json.load(f)
+        with open(fp, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def save_framing(data):
-    with open(sv.FRAMING, "w", encoding="utf-8") as f:
+def save_static_framing(folder, data):
+    sp = static_spanned_dir(folder)
+    if not sp:
+        return
+    os.makedirs(sp, exist_ok=True)
+    with open(static_framing_path(folder), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def static_render_state_path(folder):
+    sp = static_spanned_dir(folder)
+    return os.path.join(sp, ".render-state.json") if sp else ""
+
+
+def load_static_render_state(folder):
+    rp = static_render_state_path(folder)
+    if not rp:
+        return {}
+    try:
+        with open(rp, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_static_render_state(folder, state):
+    sp = static_spanned_dir(folder)
+    rp = static_render_state_path(folder)
+    if not sp or not rp:
+        return
+    os.makedirs(sp, exist_ok=True)
+    with open(rp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+        f.write("\n")
+
+
+def _static_sig(src_path, entry):
+    try:
+        st = os.stat(src_path)
+        mtime_ns, size = st.st_mtime_ns, st.st_size
+    except OSError:
+        mtime_ns, size = 0, 0
+    return {
+        "mode": (entry or {}).get("fill", "plain"),
+        "main_window": (entry or {}).get("main_window", "") if entry else "",
+        "mtime_ns": mtime_ns,
+        "size": size,
+    }
+
+
+def _is_static_stale(folder, name, src_path, rend_path, fr, rstate):
+    if not rend_path:
+        return True
+    sig = _static_sig(src_path, fr.get(name))
+    if name in rstate:
+        return rstate[name] != sig
+    try:
+        rmt = os.path.getmtime(rend_path)
+        fp = static_framing_path(folder)
+        if fp and os.path.isfile(fp) and rmt < os.path.getmtime(fp):
+            return True
+        if os.path.isfile(src_path) and rmt < os.path.getmtime(src_path):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def find_static_photo(folder, name):
+    if not folder or not os.path.isdir(folder) or not name:
+        return None
+    try:
+        for fn in os.listdir(folder):
+            full = os.path.join(folder, fn)
+            if not os.path.isfile(full):
+                continue
+            base, ext = os.path.splitext(fn)
+            if base == name and ext.lower() in IMAGE_EXTS:
+                return full
+    except OSError:
+        pass
+    return None
+
+
+def find_rendered_static_photo(folder, name):
+    sp = static_spanned_dir(folder)
+    if not sp or not os.path.isdir(sp):
+        return None
+    for ext in (".jpg", ".jpeg", ".png"):
+        p = os.path.join(sp, f"{name}_span{ext}")
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def list_static_photos(folder):
+    items = []
+    if not folder or not os.path.isdir(folder):
+        return items
+    fr = load_static_framing(folder)
+    rstate = load_static_render_state(folder)
+    try:
+        entries = sorted(os.listdir(folder), key=str.lower)
+    except OSError:
+        return items
+    for fn in entries:
+        if fn.startswith("."):
+            continue
+        full = os.path.join(folder, fn)
+        if not os.path.isfile(full):
+            continue
+        base, ext = os.path.splitext(fn)
+        if ext.lower() not in IMAGE_EXTS:
+            continue
+        rend = find_rendered_static_photo(folder, base)
+        stale = _is_static_stale(folder, base, full, rend, fr, rstate)
+        items.append({
+            "name": base,
+            "file": fn,
+            "path": full,
+            "rendered": rend is not None,
+            "stale": stale,
+            "rendered_file": os.path.basename(rend) if rend else "",
+            "framing": fr.get(base),
+        })
+    return items
+
+
+def get_photo_meta(folder, name):
+    p = find_static_photo(folder, name)
+    if not p:
+        return None
+    try:
+        st = os.stat(p)
+        sig = (p, st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = (p, 0, 0)
+    cached = PHOTO_META_CACHE.get(p)
+    if cached and cached.get("sig") == sig:
+        return cached
+    vw, vh, _fps, _dur = sv.probe(p)
+    meta = {"path": p, "vw": vw, "vh": vh, "sig": sig}
+    PHOTO_META_CACHE[p] = meta
+    return meta
+
+
+def browse_folder_dialog(initial_dir=""):
+    init_escaped = (initial_dir or "").replace("'", "''")
+    ps = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$d.Description = 'Select your static wallpapers folder'; "
+        "$d.ShowNewFolderButton = $true; "
+        f"$init = '{init_escaped}'; "
+        "if ($init -and (Test-Path -LiteralPath $init)) { $d.SelectedPath = $init }; "
+        "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+    )
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-Command", ps], capture_output=True, text=True)
+    if r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def apply_windows_span_wallpaper(image_path, position=5):
+    esc = image_path.replace("'", "''")
+    ps = (
+        f"$p = '{esc}'; "
+        "if (-not (Test-Path -LiteralPath $p)) { throw 'Image file not found' }; "
+        "Add-Type -TypeDefinition @'\n"
+        "using System;\n"
+        "using System.Runtime.InteropServices;\n"
+        "[ComImport, Guid(\"B92B56A9-8B55-4E14-9A89-0199BBB6F93B\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
+        "public interface IDesktopWallpaper {\n"
+        "    void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID, [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);\n"
+        "    [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID);\n"
+        "    [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint monitorIndex);\n"
+        "    uint GetMonitorDevicePathCount();\n"
+        "    void GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorID, out RECT displayRect);\n"
+        "    void SetBackgroundColor(uint color);\n"
+        "    uint GetBackgroundColor();\n"
+        "    void SetPosition(int position);\n"
+        "    int GetPosition();\n"
+        "    void SetSlideshow(IntPtr items);\n"
+        "    IntPtr GetSlideshow();\n"
+        "    void SetSlideshowOptions(uint options, uint slideshowTick);\n"
+        "    void GetSlideshowOptions(out uint options, out uint slideshowTick);\n"
+        "    void AdvanceSlideshow([MarshalAs(UnmanagedType.LPWStr)] string monitorID, int direction);\n"
+        "    int GetStatus();\n"
+        "    bool Enable([MarshalAs(UnmanagedType.Bool)] bool enable);\n"
+        "}\n"
+        "[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }\n"
+        "public static class WinSpanApply {\n"
+        "    [DllImport(\"user32.dll\", CharSet = CharSet.Unicode, SetLastError = true)]\n"
+        "    public static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, string pvParam, uint fWinIni);\n"
+        "    public static void Apply(string path, int pos) {\n"
+        "        try {\n"
+        "            var t = Type.GetTypeFromCLSID(new Guid(\"C2CF3110-460E-4fc1-B9D0-8A1C0C9CC4BD\"));\n"
+        "            var dw = (IDesktopWallpaper)Activator.CreateInstance(t);\n"
+        "            dw.Enable(true);\n"
+        "            dw.SetPosition(pos);\n"
+        "            dw.SetWallpaper(null, path);\n"
+        "        } catch {\n"
+        "            SystemParametersInfoW(0x0014, 0, path, 3);\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "'@; "
+        f"[WinSpanApply]::Apply($p, {int(position)})"
+    )
+    b64 = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-EncodedCommand", b64], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout)[-300:]
+    return True, "Applied as Windows Span wallpaper."
+
+
+def apply_windows_span_slideshow(folder_path, default_tick_ms=60000, tick_ms=None, shuffle=None, position=5):
+    esc = folder_path.replace("'", "''")
+    t_arg = -1 if tick_ms is None else max(10000, int(tick_ms))
+    s_arg = -1 if shuffle is None else (1 if shuffle else 0)
+    ps = (
+        f"$p = '{esc}'; "
+        "if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw 'Slideshow folder not found' }; "
+        "Add-Type -TypeDefinition @'\n"
+        "using System;\n"
+        "using System.Runtime.InteropServices;\n"
+        "[ComImport, Guid(\"B92B56A9-8B55-4E14-9A89-0199BBB6F93B\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
+        "public interface IDesktopWallpaper {\n"
+        "    void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID, [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);\n"
+        "    [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID);\n"
+        "    [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint monitorIndex);\n"
+        "    uint GetMonitorDevicePathCount();\n"
+        "    void GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorID, out RECT displayRect);\n"
+        "    void SetBackgroundColor(uint color);\n"
+        "    uint GetBackgroundColor();\n"
+        "    void SetPosition(int position);\n"
+        "    int GetPosition();\n"
+        "    void SetSlideshow(IntPtr items);\n"
+        "    IntPtr GetSlideshow();\n"
+        "    void SetSlideshowOptions(int options, uint slideshowTick);\n"
+        "    void GetSlideshowOptions(out int options, out uint slideshowTick);\n"
+        "    void AdvanceSlideshow([MarshalAs(UnmanagedType.LPWStr)] string monitorID, int direction);\n"
+        "    int GetStatus();\n"
+        "    void Enable([MarshalAs(UnmanagedType.Bool)] bool enable);\n"
+        "}\n"
+        "[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }\n"
+        "public static class WinSpanSlideshow {\n"
+        "    [DllImport(\"shell32.dll\", CharSet = CharSet.Unicode, PreserveSig = false)]\n"
+        "    public static extern void SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IntPtr ppv);\n"
+        "    [DllImport(\"shell32.dll\", PreserveSig = false)]\n"
+        "    public static extern void SHCreateShellItemArrayFromShellItem(IntPtr psi, ref Guid riid, out IntPtr ppv);\n"
+        "    public static void Apply(string folderPath, uint defaultTickMs, int explicitTickMs, int explicitShuffle, int pos) {\n"
+        "        var dw = (IDesktopWallpaper)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid(\"C2CF3110-460E-4fc1-B9D0-8A1C0C9CC4BD\")));\n"
+        "        int opts = 1; uint tick = defaultTickMs;\n"
+        "        try {\n"
+        "            int curOpts; uint curTick;\n"
+        "            dw.GetSlideshowOptions(out curOpts, out curTick);\n"
+        "            if (curTick >= 10000) tick = curTick;\n"
+        "            opts = (curOpts | 1);\n"
+        "        } catch { opts = 1; tick = defaultTickMs; }\n"
+        "        if (explicitTickMs >= 10000) tick = (uint)explicitTickMs;\n"
+        "        if (explicitShuffle == 1) opts = 1;\n"
+        "        else if (explicitShuffle == 0) opts = 0;\n"
+        "        dw.Enable(true);\n"
+        "        dw.SetPosition(pos);\n"
+        "        Guid iidItem = new Guid(\"43826d1e-e718-42ee-bc55-a1e261c37bfe\");\n"
+        "        Guid iidArr  = new Guid(\"B63EA76D-1F85-456F-A19C-48159EFA858B\");\n"
+        "        IntPtr itemPtr, arrPtr;\n"
+        "        SHCreateItemFromParsingName(folderPath, IntPtr.Zero, ref iidItem, out itemPtr);\n"
+        "        try {\n"
+        "            SHCreateShellItemArrayFromShellItem(itemPtr, ref iidArr, out arrPtr);\n"
+        "            try {\n"
+        "                dw.SetSlideshow(arrPtr);\n"
+        "            } finally {\n"
+        "                Marshal.Release(arrPtr);\n"
+        "            }\n"
+        "        } finally {\n"
+        "            Marshal.Release(itemPtr);\n"
+        "        }\n"
+        "        dw.SetSlideshowOptions(opts, tick);\n"
+        "        dw.AdvanceSlideshow(null, 0);\n"
+        "    }\n"
+        "}\n"
+        "'@; "
+        f"[WinSpanSlideshow]::Apply($p, {int(default_tick_ms)}, {t_arg}, {s_arg}, {int(position)})"
+    )
+    b64 = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-EncodedCommand", b64], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout)[-300:]
+    return True, "Applied folder as Windows slideshow."
+
+
+def get_active_windows_wallpaper():
+    ps = (
+        "Add-Type -TypeDefinition @'\n"
+        "using System;\n"
+        "using System.Runtime.InteropServices;\n"
+        "[ComImport, Guid(\"B92B56A9-8B55-4E14-9A89-0199BBB6F93B\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n"
+        "public interface IDesktopWallpaper {\n"
+        "    void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID, [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);\n"
+        "    [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID);\n"
+        "    [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint monitorIndex);\n"
+        "    uint GetMonitorDevicePathCount();\n"
+        "    void GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorID, out IntPtr displayRect);\n"
+        "    void SetBackgroundColor(uint color);\n"
+        "    uint GetBackgroundColor();\n"
+        "    void SetPosition(int position);\n"
+        "    int GetPosition();\n"
+        "    void SetSlideshow(IntPtr items);\n"
+        "    IntPtr GetSlideshow();\n"
+        "    void SetSlideshowOptions(int options, uint slideshowTick);\n"
+        "    void GetSlideshowOptions(out int options, out uint slideshowTick);\n"
+        "    void AdvanceSlideshow([MarshalAs(UnmanagedType.LPWStr)] string monitorID, int direction);\n"
+        "    int GetStatus();\n"
+        "    void Enable([MarshalAs(UnmanagedType.Bool)] bool enable);\n"
+        "}\n"
+        "public static class WinWpQuery {\n"
+        "    public static string Current() {\n"
+        "        try {\n"
+        "            var dw = (IDesktopWallpaper)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid(\"C2CF3110-460E-4fc1-B9D0-8A1C0C9CC4BD\")));\n"
+        "            return dw.GetWallpaper(dw.GetMonitorDevicePathAt(0)) ?? \"\";\n"
+        "        } catch { return \"\"; }\n"
+        "    }\n"
+        "}\n"
+        "'@; "
+        "[WinWpQuery]::Current()"
+    )
+    b64 = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-EncodedCommand", b64], capture_output=True, text=True)
+    if r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()
+
+
+def clean_unused_static_renders(folder):
+    out_dir = static_spanned_dir(folder)
+    if not out_dir or not os.path.isdir(out_dir):
+        return 0, ""
+    raw_active = get_active_windows_wallpaper()
+    active_norm = os.path.normcase(os.path.abspath(raw_active)) if raw_active else ""
+    rstate = load_static_render_state(folder)
+    removed = 0
+    kept_name = ""
+    for fn in list(os.listdir(out_dir)):
+        base, ext = os.path.splitext(fn)
+        if ext.lower() not in IMAGE_EXTS or not base.endswith("_span"):
+            continue
+        full = os.path.normcase(os.path.abspath(os.path.join(out_dir, fn)))
+        if active_norm and full == active_norm:
+            kept_name = fn
+            continue
+        try:
+            os.remove(os.path.join(out_dir, fn))
+            stem = base[:-5]
+            rstate.pop(stem, None)
+            removed += 1
+        except OSError:
+            pass
+    save_static_render_state(folder, rstate)
+    return removed, kept_name
+
+
+def load_framing(folder=None):
+    fp = video_framing_path(folder)
+    try:
+        with open(fp, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_framing(data, folder=None):
+    fp = video_framing_path(folder)
+    out_dir = os.path.dirname(fp)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(fp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
 
@@ -54,8 +500,10 @@ def load_kit():
         return {}
 
 
-def find_video_path(name):
-    _lib, orig_dir, _span, _arch = get_dirs()
+def find_video_path(name, folder=None):
+    orig_dir = (folder or get_videos_dir()).strip()
+    if not orig_dir or not os.path.isdir(orig_dir):
+        return None
     for ext in VIDEO_EXTS:
         p = os.path.join(orig_dir, name + ext)
         if os.path.isfile(p):
@@ -74,22 +522,24 @@ def find_ai_file(name, kind="filled"):
     return None
 
 
-def list_originals():
+def list_originals(folder=None):
     items = []
-    _lib, orig_dir, span_dir, _arch = get_dirs()
-    if not os.path.isdir(orig_dir):
+    fdir = (folder or get_videos_dir()).strip()
+    span_dir = video_output_dir(fdir)
+    if not fdir or not os.path.isdir(fdir):
         return items
-    fr = load_framing()
-    for fn in sorted(os.listdir(orig_dir), key=str.lower):
+    fr = load_framing(fdir)
+    for fn in sorted(os.listdir(fdir), key=str.lower):
         base, ext = os.path.splitext(fn)
         if ext.lower() not in VIDEO_EXTS:
             continue
-        rendered = os.path.isfile(os.path.join(span_dir, base + "_span.mp4"))
+        rendered = bool(span_dir and os.path.isfile(os.path.join(span_dir, base + "_span.mp4")))
         has_ai = sv.ai_backdrop(base) is not None
         has_extend = find_ai_file(base, "extend") is not None
         items.append({
             "name": base,
             "file": fn,
+            "path": os.path.join(fdir, fn),
             "rendered": rendered,
             "has_ai": has_ai,
             "has_extend": has_extend,
@@ -98,16 +548,132 @@ def list_originals():
     return items
 
 
-def get_video_meta(name):
-    if name in META_CACHE and os.path.isfile(META_CACHE[name]["path"]):
-        return META_CACHE[name]
-    p = find_video_path(name)
+def get_video_meta(name, folder=None):
+    p = find_video_path(name, folder)
     if not p:
         return None
+    cached = META_CACHE.get(p)
+    if cached and os.path.isfile(cached["path"]):
+        return cached
     vw, vh, fps, dur = sv.probe(p)
     meta = {"path": p, "vw": vw, "vh": vh, "fps": fps, "dur": dur}
-    META_CACHE[name] = meta
+    META_CACHE[p] = meta
     return meta
+
+
+def render_custom_video(src_path, out_path, mode="plain", mwin=""):
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    stem = os.path.splitext(os.path.basename(src_path))[0]
+    fd, tmp_path = tempfile.mkstemp(prefix="spanvid_", suffix=".mp4")
+    os.close(fd)
+    try:
+        cmd = [
+            sys.executable, os.path.join(HERE, "spanvideo.py"),
+            "render", src_path, "--out", tmp_path, "--no-framing",
+        ]
+        if mode and mode != "plain":
+            fill = (sv.ai_backdrop(stem) or "mirror") if mode == "ai" else mode
+            cmd += ["--fill", fill]
+            if mwin:
+                cmd += ["--main-window", str(mwin)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            return r.returncode, (r.stderr or r.stdout)[-400:]
+        shutil.copy2(tmp_path, out_path)
+        return 0, ""
+    finally:
+        if os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def load_rgb_config():
+    p = os.path.join(RGB_DIR, "rgb-config.json")
+    cfg = {"pastel_strength": 0.5, "fallback_hex": "aa60ff"}
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            cfg.update(d)
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_rgb_config(patch):
+    cfg = load_rgb_config()
+    if "pastel_strength" in patch:
+        cfg["pastel_strength"] = round(min(1.0, max(0.0, float(patch["pastel_strength"]))), 3)
+    if "fallback_hex" in patch:
+        hx = str(patch["fallback_hex"]).strip().lstrip("#").lower()
+        if len(hx) == 6 and all(c in "0123456789abcdef" for c in hx):
+            cfg["fallback_hex"] = hx
+    os.makedirs(RGB_DIR, exist_ok=True)
+    with open(os.path.join(RGB_DIR, "rgb-config.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    return cfg
+
+
+def load_rgb_palettes():
+    p = os.path.join(RGB_DIR, "rgb-palettes.json")
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_rgb_palettes(data):
+    os.makedirs(RGB_DIR, exist_ok=True)
+    with open(os.path.join(RGB_DIR, "rgb-palettes.json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def find_rgb_override(name):
+    if not name:
+        return None
+    want = os.path.splitext(os.path.basename(name))[0].lower()
+    if want.endswith("_span"):
+        want = want[:-5]
+    pals = load_rgb_palettes()
+    for k, v in pals.items():
+        kn = os.path.splitext(os.path.basename(k))[0].lower()
+        if kn.endswith("_span"):
+            kn = kn[:-5]
+        if kn == want:
+            return k, v
+    return None
+
+
+def preview_rgb_for_file(path):
+    ps1 = os.path.join(RGB_DIR, "rgb-sync.ps1")
+    if not os.path.isfile(ps1) or not path or not os.path.isfile(path):
+        return {"ok": False, "error": "File or rgb-sync.ps1 not found"}
+    r = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, "-Thumb", path, "-PreviewOnly"],
+        capture_output=True, text=True, creationflags=0x08000000,
+    )
+    if r.returncode != 0:
+        return {"ok": False, "error": (r.stderr or r.stdout)[-300:]}
+    try:
+        return json.loads((r.stdout or "").strip().splitlines()[-1])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def trigger_rgb_hardware_sync(media_path=""):
+    if media_path and os.path.isfile(media_path):
+        ve.trigger_rgb_sync(media_path, int(ve.load_state().get("photo_fit", 5)))
+        return True, "Triggered RGB sync for active media."
+    r = subprocess.run(["schtasks.exe", "/run", "/tn", "Lively RGB sync"], capture_output=True, text=True, creationflags=0x08000000)
+    if r.returncode == 0:
+        return True, "Triggered RGB sync."
+    return False, (r.stderr or r.stdout)[-200:]
 
 
 def enrich_layout():
@@ -139,6 +705,13 @@ def public_config():
     cfg = sv.load_config()
     return {
         "library_dir": cfg["library_dir"],
+        "photos_originals_dir": cfg["photos_originals_dir"],
+        "photos_spanned_dir": cfg["photos_spanned_dir"],
+        "videos_originals_dir": cfg["videos_originals_dir"],
+        "videos_spanned_dir": cfg["videos_spanned_dir"],
+        "videos_dir": get_videos_dir(),
+        "static_photos_dir": get_static_dir(),
+        "last_view": cfg.get("last_view", "photos"),
         "ai_provider": cfg.get("ai_provider", "none"),
         "ai_model": cfg.get("ai_model", ""),
         "has_api_key": bool(cfg.get("ai_api_key")),
@@ -146,19 +719,11 @@ def public_config():
     }
 
 
-def run_render_ps1(args):
-    ps1 = os.path.join(HERE, "render_all.ps1")
-    return subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, *args],
-        capture_output=True, text=True
-    )
-
-
 HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>SpanVideo Studio</title>
+<title>SpanWallpaper Studio</title>
 <style>
   :root {
     --bg: #0f1117; --panel: #171a23; --card: #1e2230; --border: #2c3245;
@@ -174,7 +739,10 @@ HTML = r"""<!doctype html>
   .tab.active { background: #263659; border-color: #3f63a8; color: #fff; font-weight: 600; }
   .layout { flex: 1; display: flex; min-height: 0; }
   aside { width: 290px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
-  .search { padding: 10px; border-bottom: 1px solid var(--border); }
+  .search { padding: 10px; border-bottom: 1px solid var(--border); display: grid; gap: 8px; }
+  .view-switch { display: none; }
+  .folder-bar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: #141822; border-bottom: 1px solid var(--border); font-size: 12px; flex-wrap: wrap; }
+  .folder-bar input { flex: 1; min-width: 240px; font-size: 12px; padding: 5px 9px; }
   .search input { width: 100%; padding: 7px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 13px; }
   .list { flex: 1; overflow-y: auto; padding: 6px; }
   .item { padding: 8px 10px; border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; margin-bottom: 2px; }
@@ -183,7 +751,8 @@ HTML = r"""<!doctype html>
   .item .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .badges { display: flex; gap: 4px; flex-shrink: 0; }
   .badge { font-size: 10px; padding: 2px 6px; border-radius: 99px; font-weight: 600; text-transform: uppercase; }
-  .b-new { background: #4a3512; color: var(--warn); }
+  .b-new { background: #262a36; color: var(--muted); }
+  .b-stale { background: #4a3512; color: var(--warn); }
   .b-ai { background: #2b2152; color: #b99cff; }
   .b-fr { background: #193a2b; color: var(--ok); }
   .b-pl { background: #262a36; color: var(--muted); }
@@ -226,34 +795,51 @@ HTML = r"""<!doctype html>
   .warn-pill { color: var(--warn); font-weight: 600; }
   .ok-pill { color: var(--ok); font-weight: 600; }
   .err-pill { color: var(--err); font-weight: 600; }
+  .swatch { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); font-size: 12px; }
+  .swatch-dot { width: 18px; height: 18px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.25); }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <h1>SpanVideo Studio</h1>
+    <h1>SpanWallpaper Studio</h1>
     <div class="tabs">
-      <button class="tab active" data-tab="framing" onclick="switchTab('framing', this)">Framing &amp; Library</button>
+      <button class="tab active" data-tab="photos" onclick="switchTopTab('photos', this)">Photos (Static)</button>
+      <button class="tab" data-tab="videos" onclick="switchTopTab('videos', this)">Videos</button>
+      <button class="tab" data-tab="desktop" onclick="switchTab('desktop', this)">Desktop &amp; Screensaver</button>
+      <button class="tab" data-tab="rgb" onclick="switchTab('rgb', this)">RGB Lighting</button>
       <button class="tab" data-tab="aifill" onclick="switchTab('aifill', this)">AI Backdrops</button>
       <button class="tab" data-tab="monitors" onclick="switchTab('monitors', this)">Monitors &amp; Calibration</button>
       <button class="tab" data-tab="guide" onclick="switchTab('guide', this)">How to Use</button>
     </div>
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;">
-    <button onclick="openFolder('originals')" title="Open Originals folder to drop in new video downloads">Open Originals</button>
-    <button onclick="openFolder('custom_span')" title="Open CustomSpan folder used by Lively Wallpaper">Open CustomSpan</button>
     <button onclick="refreshAll()">Refresh</button>
     <button class="danger" onclick="shutdownApp()">Close</button>
   </div>
 </header>
 <div class="layout">
   <aside>
-    <div class="search"><input id="q" placeholder="Filter wallpapers..." oninput="renderList()"></div>
+    <div class="search">
+      <input id="q" placeholder="Filter wallpapers..." oninput="renderList()">
+    </div>
     <div class="list" id="list"></div>
   </aside>
   <main>
     <!-- TAB 1: FRAMING & LIBRARY -->
     <section id="tab-framing" class="tab-pane active">
+      <div class="folder-bar" id="folderBar">
+        <label id="folderBarLabel" style="color:var(--muted);font-weight:600;">Photos Folder</label>
+        <input id="folderInput" type="text" placeholder="Paste folder path or click Browse...">
+        <button onclick="setFolderFromInput()">Load</button>
+        <button onclick="browseActiveFolder()">Browse...</button>
+        <button onclick="openFolder('active_source')" title="Open current source wallpaper folder">Open Source</button>
+        <button id="btnOpenOut" onclick="openFolder('active_out')" title="Open rendered Spanned output folder">Open Spanned</button>
+        <button id="btnResetDefaultPhotos" style="display:none" onclick="resetDefaultPhotosFolder()" title="Switch back to WallpaperSuite default photos folder">Use Default Photos</button>
+        <button id="btnResetLively" style="display:none" onclick="resetLivelyFolder()" title="Switch back to WallpaperSuite default videos folder">Use Default Videos</button>
+        <button id="btnCleanPhotos" onclick="cleanUnusedPhotos()" title="Delete unused *_span files from Spanned\ while keeping all saved framings and the active desktop wallpaper">Clean Unused Renders</button>
+        <button id="btnWinBg" onclick="openFolder('win_bg')" title="Open Windows Background settings">Windows Settings</button>
+      </div>
       <div class="toolbar">
         <div class="ctrl">
           <label>Mode</label>
@@ -270,16 +856,22 @@ HTML = r"""<!doctype html>
           <label>Zoom <span id="zoomVal">0.56</span></label>
           <input id="zoom" type="range" min="0.35" max="0.95" step="0.005" value="0.563" oninput="onZoom(this.value)">
         </div>
-        <div class="ctrl">
+        <div class="ctrl" id="timeCtrl">
           <label>Time <span id="timeVal">3.0s</span></label>
           <input id="time" type="range" min="0" max="15" step="0.5" value="3" onchange="loadFrame()">
         </div>
         <div style="flex:1"></div>
+        <button id="btnFillBoth" style="display:none" onclick="fillBothPhoto()" title="Crop cleanly to fill both monitors with no black bars">Fill Both</button>
+        <button id="btnFitWhole" style="display:none" onclick="fitWholePhoto()" title="Fit the entire photo inside your screens with black fill">Fit Whole</button>
         <button onclick="resetCenter()">Center</button>
-        <button class="primary" id="btnSave" onclick="saveCurrent(false)">Save Framing</button>
+        <button class="primary" id="btnSave" onclick="saveCurrent(false)" title="Save crop/position metadata only — no image/video duplicate created">Save Framing</button>
         <button class="good" id="btnRender" onclick="saveCurrent(true)">Save &amp; Render</button>
-        <button onclick="renderAllNew()">Render All New</button>
-        <button class="danger" onclick="archiveCurrent()">Archive</button>
+        <button id="btnRenderAll" onclick="renderAllNew()">Render New / Edited</button>
+        <button class="primary" id="btnApplyWall" style="display:none" onclick="applyWallpaperNow()" title="Render ONLY this photo and set it as a single non-rotating Windows Span wallpaper">Set Single Wallpaper</button>
+        <button class="good" id="btnApplySlideshow" style="display:none" onclick="applySlideshowFolder()" title="Render any new/edited photos and set Spanned\ as your rotating Windows Span slideshow">Apply Folder as Slideshow</button>
+        <button class="primary" id="btnPlayVideo" style="display:none" onclick="playSingleVideo()" title="Render (if needed) and play this single looping video behind desktop icons">Play Single Video</button>
+        <button class="good" id="btnStartVidRot" style="display:none" onclick="startVideoRotation()" title="Start rotating video wallpapers from this folder's Spanned\ output">Start Video Rotation</button>
+        <button class="danger" id="btnArchive" onclick="archiveCurrent()">Archive</button>
       </div>
       <div class="stage">
         <div class="pane">
@@ -364,7 +956,154 @@ HTML = r"""<!doctype html>
       </div>
     </section>
 
-    <!-- TAB 3: MONITORS & CALIBRATION -->
+    <!-- TAB 3: DESKTOP & SCREENSAVER -->
+    <section id="tab-desktop" class="tab-pane">
+      <div class="scroll-page">
+        <div class="card">
+          <h2>Live Desktop Status</h2>
+          <p id="deskLiveStatus">Loading status...</p>
+        </div>
+
+        <div class="card">
+          <h2>Static Photo Desktop &amp; Slideshow Controls</h2>
+          <p>Controls Windows native wallpaper &amp; slideshow directly (automatically stops the video engine if running).</p>
+          <div class="row">
+            <div class="ctrl">
+              <label>Fit Mode</label>
+              <select id="photoFitSelect">
+                <option value="5">Span (multi-monitor)</option>
+                <option value="4">Fill</option>
+                <option value="3">Fit</option>
+              </select>
+            </div>
+            <div class="ctrl">
+              <label>Change Every</label>
+              <select id="photoIntervalSelect">
+                <option value="1">1 min</option>
+                <option value="5">5 min</option>
+                <option value="15">15 min</option>
+                <option value="30">30 min</option>
+                <option value="60">1 hour</option>
+              </select>
+            </div>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="photoShuffleChk" type="checkbox" checked>
+              <span>Shuffle</span>
+            </label>
+            <button class="good" onclick="applyDesktopPhotoSlideshow()">Apply Photo Slideshow Now</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Lightweight Video Wallpaper Engine (<code>mpv</code> Direct3D11)</h2>
+          <p>Zero-gap switching via IPC, automatic game/fullscreen pause &amp; VRAM release, and synced RGB updates — with Lively completely removed.</p>
+          <div class="row">
+            <div class="ctrl">
+              <label>Rotate Every</label>
+              <select id="vidIntervalSelect">
+                <option value="1">1 min</option>
+                <option value="5">5 min</option>
+                <option value="15">15 min</option>
+                <option value="30" selected>30 min</option>
+                <option value="60">1 hour</option>
+              </select>
+            </div>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="vidShuffleChk" type="checkbox" checked>
+              <span>Shuffle</span>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="vidPauseFsChk" type="checkbox" checked>
+              <span>Pause on Fullscreen</span>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="vidFreeGameChk" type="checkbox" checked>
+              <span>Free 100% VRAM in Games</span>
+            </label>
+          </div>
+          <div class="row">
+            <button class="good" onclick="startVideoRotation(true)">Start Video Rotation</button>
+            <button class="primary" onclick="playSingleVideo(true)">Play Selected Single Video</button>
+            <button onclick="controlVideoEngine('next')">Next Video (Win+PgUp)</button>
+            <button onclick="controlVideoEngine('toggle-pause')">Pause / Resume (Win+PgDn)</button>
+            <button class="danger" onclick="controlVideoEngine('stop')">Stop Video Engine</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Screensaver (Auto-Linked to Active Desktop Content)</h2>
+          <p>Plays your active photo, slideshow, or live video fullscreen when idle or when you press <code>Win+Home</code>, freeing 100% of player/bitmap memory immediately on wake.</p>
+          <div class="row">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="ssEnabledChk" type="checkbox">
+              <span>Enable Idle Screensaver</span>
+            </label>
+            <div class="ctrl">
+              <label>Idle Timeout</label>
+              <select id="ssTimeoutSelect">
+                <option value="1">1 min</option>
+                <option value="3">3 min</option>
+                <option value="5">5 min</option>
+                <option value="10" selected>10 min</option>
+                <option value="15">15 min</option>
+                <option value="30">30 min</option>
+              </select>
+            </div>
+            <button class="primary" onclick="saveScreensaverSettings()">Save Screensaver Settings</button>
+            <button onclick="testScreensaverNow()">Test Screensaver Now</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: RGB LIGHTING -->
+    <section id="tab-rgb" class="tab-pane">
+      <div class="scroll-page">
+        <div class="card">
+          <h2>Global Pastel Tuning &amp; Fallback Colour</h2>
+          <p>Applies automatically whenever static photos or video wallpapers change (excluding white/grey washes). Saved to <code>rgb\rgb-config.json</code>.</p>
+          <div class="row">
+            <div class="ctrl">
+              <label>Pastel Strength <span id="rgbPastelVal">50%</span></label>
+              <input id="rgbPastelSlider" type="range" min="0" max="1" step="0.05" value="0.5" oninput="document.getElementById('rgbPastelVal').textContent=Math.round(this.value*100)+'%'">
+            </div>
+            <div class="ctrl">
+              <label>Fallback Colour (Monochrome/Dark)</label>
+              <input id="rgbFallbackPicker" type="color" value="#aa60ff" style="width:46px;height:32px;padding:2px;">
+            </div>
+            <button class="primary" onclick="saveRgbSettings()">Save Global RGB Settings</button>
+            <button class="good" onclick="syncRgbNow()">Sync Hardware Now</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Selected Wallpaper Colour Preview &amp; Custom Override &mdash; <span id="rgbCurName">Select a wallpaper on the left</span></h2>
+          <p>Preview what colours the auto-picker pulls from the selected wallpaper, or pin custom Primary &amp; Wave colours directly in <code>rgb\rgb-palettes.json</code>.</p>
+          <div class="row" id="rgbSwatches">
+            <span style="color:var(--muted);font-size:12px;">Click Preview Auto Colours to inspect.</span>
+          </div>
+          <div class="row">
+            <button class="primary" onclick="previewCurrentRgb()">Preview Auto Colours</button>
+            <div class="ctrl">
+              <label>Primary (RAM + Side)</label>
+              <input id="rgbOv1" type="color" value="#aa60ff" style="width:46px;height:32px;padding:2px;">
+            </div>
+            <div class="ctrl">
+              <label>Wave 1 (Keys + Fans)</label>
+              <input id="rgbOv2" type="color" value="#c478ff" style="width:46px;height:32px;padding:2px;">
+            </div>
+            <div class="ctrl">
+              <label>Wave 2</label>
+              <input id="rgbOv3" type="color" value="#8a5cff" style="width:46px;height:32px;padding:2px;">
+            </div>
+            <button class="good" onclick="saveRgbOverride()">Pin Custom Override</button>
+            <button class="danger" onclick="clearRgbOverride()">Reset to Auto</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: MONITORS & CALIBRATION -->
     <section id="tab-monitors" class="tab-pane">
       <div class="scroll-page">
         <div class="card">
@@ -393,48 +1132,32 @@ HTML = r"""<!doctype html>
       </div>
     </section>
 
-    <!-- TAB 4: HOW TO USE -->
+    <!-- TAB 6: HOW TO USE -->
     <section id="tab-guide" class="tab-pane">
       <div class="scroll-page">
         <div class="card">
-          <h2>1. First-Time Setup &amp; Monitor Calibration</h2>
-          <p>Do this once when you install SpanVideo (or right after moving/adding monitors). First arrange your screens in <b>Windows Display Settings</b>, then open the calibration tab, enter each monitor's real diagonal size in inches, and click <b>Detect &amp; Save Layout</b>. Use <b>Generate Alignment Grid</b> to check straight lines across bezels.</p>
-          <div class="row">
-            <button class="primary" onclick="openTab('monitors')">Open Monitors &amp; Calibration</button>
-          </div>
+          <h2>1. Photos (Static) vs Videos &amp; Lean WallpaperSuite Folders</h2>
+          <p>Everything lives neatly inside <code>WallpaperSuite\wallpapers\</code> (<code>photos\originals</code> &rarr; <code>spanned</code>, and <code>videos\originals</code> &rarr; <code>spanned</code>), or pick any custom folder with <b>Browse...</b> to auto-render into a <code>Spanned\</code> subfolder.</p>
         </div>
 
         <div class="card">
-          <h2>2. Add New Video Wallpapers</h2>
-          <p>Drop downloaded `.mp4` / `.mkv` / `.webm` videos into your <b>Originals</b> folder, click <b>Refresh</b> at top right, and select a video on the left. Click <b>Save &amp; Render</b> for one wallpaper, or <b>Render All New</b> to process every unrendered video straight into <b>CustomSpan</b> for Lively (with Placement set to <b>Span</b>).</p>
-          <div class="row">
-            <button onclick="openFolder('originals')">Open Originals Folder</button>
-            <button onclick="openFolder('custom_span')">Open CustomSpan Folder</button>
-            <button class="primary" onclick="openTab('framing')">Go to Framing &amp; Library</button>
-          </div>
+          <h2>2. Zero-Duplication Single Wallpaper vs Rotating Slideshow</h2>
+          <p>Frame as many wallpapers as you like with <b>Save Framing</b> (stores only JSON coordinates, zero duplicate images). Click <b>Set Single Wallpaper</b> for one static image, <b>Clean Unused Renders</b> to prune old <code>*_span</code> files while keeping your saved framings, or open <b>Desktop &amp; Screensaver</b> for full timer/shuffle/screensaver controls.</p>
         </div>
 
         <div class="card">
-          <h2>3. Frame a Video &amp; Fill Empty Side Screens</h2>
-          <p>Drag the <b>Gold box</b> on the left preview and adjust the <b>Zoom</b> slider to pick which part sits on your Main display. Use <b>Mode</b> to choose how side screens are filled: <b>Plain</b> (full physical span), <b>Mirror</b>, <b>Dark fade</b>, <b>Soft blur</b>, <b>Black</b>, or <b>AI backdrop</b>.</p>
+          <h2>3. Native Video Engine &amp; Hotkeys (No Lively Needed)</h2>
+          <p>Click <b>Play Single Video</b> or <b>Start Video Rotation</b> to play spanned videos directly behind your desktop icons via lightweight hardware-decoded <code>mpv</code>. Hotkeys: <code>Win+Home</code> (synced screensaver), <code>Win+Shift+Home</code> (sleep), <code>Win+PgUp</code> (next photo/video), <code>Win+PgDn</code> (pause/resume video).</p>
         </div>
 
         <div class="card">
-          <h2>4. AI Backdrops (Free Manual vs Optional BYOK API)</h2>
-          <p>Want seamless scenery extended onto a portrait side monitor? Open <b>AI Backdrops</b>. You can use the <b>Free Manual</b> workflow (export <code>_extend.png</code>, paste into Gemini/ChatGPT web with the copied prompt, upload <code>_filled.png</code>) or save your own Gemini/OpenAI API key locally.</p>
-          <div class="row">
-            <button class="primary" onclick="openTab('aifill')">Open AI Backdrops</button>
-          </div>
+          <h2>4. Live RGB Lighting Studio</h2>
+          <p>Open <b>RGB Lighting</b> to preview colours extracted from any photo or video, adjust global <b>Pastel Strength</b> and monochrome <b>Fallback Colour</b>, or pin custom overrides per wallpaper.</p>
         </div>
 
         <div class="card">
-          <h2>5. Upgrading or Rearranging Monitors (e.g. 27&quot;/32&quot; + Vertical Side)</h2>
-          <p>When you swap or add a monitor: (1) arrange screens in Windows Display Settings, (2) open <b>Monitors &amp; Calibration</b>, enter the new screen sizes, and click <b>Detect &amp; Save Layout</b>, (3) if you use AI backdrops, click <b>Regenerate All AI Backdrops</b> (or upload updated fills), and (4) click <b>Re-render Entire Library</b>. Your saved framing stays centered on your main screen.</p>
-        </div>
-
-        <div class="card">
-          <h2>6. Removing / Archiving a Wallpaper</h2>
-          <p>Select any wallpaper on the left and click <b>Archive</b> in the toolbar. That moves the original video to your <code>Archive</code> folder and removes its rendered span file from <code>CustomSpan</code> so Lively stops playing it without permanently deleting your file.</p>
+          <h2>5. Monitors &amp; Seamless Mirror Fill</h2>
+          <p>Calibrate dual/mixed monitors in <b>Monitors &amp; Calibration</b>. Using <b>Mirror fill</b> on wide space/horizon shots smoothly feathers a 5% edge blend so reflections fade naturally without visible lines.</p>
         </div>
       </div>
     </section>
@@ -447,17 +1170,84 @@ HTML = r"""<!doctype html>
 
 <script>
 let STATE = {
+  view: 'photos', photoFolder: '', videoFolder: '', isDefaultPhotos: true, isLively: true,
   layout: null, items: [], cur: null, img: null, aiImg: null, kit: {}, config: {},
   vw: 3840, vh: 2160, dur: 15, x0: 0.22, y0: 0.25, w: 0.563, mode: 'plain'
 };
 let dragging = false, dragStart = null;
 
+function activeFolder() {
+  return STATE.view === 'photos' ? STATE.photoFolder : STATE.videoFolder;
+}
+
+function zoomBounds() {
+  return STATE.view === 'photos' ? { min: 0.15, max: 2.0 } : { min: 0.35, max: 0.95 };
+}
+
+function syncViewUI() {
+  const isP = (STATE.view === 'photos');
+  document.getElementById('folderBarLabel').textContent = isP ? 'Photos Folder' : 'Videos Folder';
+  document.getElementById('folderInput').value = isP ? STATE.photoFolder : STATE.videoFolder;
+  document.getElementById('btnOpenOut').textContent = 'Open Spanned';
+  document.getElementById('btnResetDefaultPhotos').style.display = (isP && !STATE.isDefaultPhotos) ? '' : 'none';
+  document.getElementById('btnResetLively').style.display = (!isP && !STATE.isLively) ? '' : 'none';
+  document.getElementById('btnCleanPhotos').style.display = isP ? '' : 'none';
+  document.getElementById('btnWinBg').style.display = isP ? '' : 'none';
+  document.getElementById('timeCtrl').style.display = isP ? 'none' : '';
+  document.getElementById('btnFillBoth').style.display = isP ? '' : 'none';
+  document.getElementById('btnFitWhole').style.display = isP ? '' : 'none';
+  document.getElementById('btnApplyWall').style.display = isP ? '' : 'none';
+  document.getElementById('btnApplySlideshow').style.display = isP ? '' : 'none';
+  document.getElementById('btnPlayVideo').style.display = isP ? 'none' : '';
+  document.getElementById('btnStartVidRot').style.display = isP ? 'none' : '';
+  document.getElementById('btnRenderAll').textContent = 'Render New / Edited';
+  document.getElementById('btnArchive').style.display = (!isP && STATE.isLively) ? '' : 'none';
+  const aiTab = document.querySelector('.tab[data-tab="aifill"]');
+  if (aiTab) aiTab.style.display = (!isP && STATE.isLively) ? '' : 'none';
+  if ((isP || !STATE.isLively) && document.getElementById('tab-aifill').classList.contains('active')) {
+    switchTab('framing', document.querySelector(`.tab[data-tab="${STATE.view}"]`));
+  }
+  const aiOpt = document.querySelector('#mode option[value="ai"]');
+  if (aiOpt) aiOpt.style.display = (!isP && STATE.isLively) ? '' : 'none';
+  const zb = zoomBounds();
+  const zEl = document.getElementById('zoom');
+  zEl.min = String(zb.min);
+  zEl.max = String(zb.max);
+  updateSrcLabel();
+}
+
+async function switchTopTab(view, btn) {
+  switchTab('framing', btn || document.querySelector(`.tab[data-tab="${view}"]`));
+  await switchView(view);
+}
+
+async function switchView(view) {
+  if (STATE.view === view && STATE.layout) return;
+  STATE.view = view;
+  STATE.cur = null;
+  STATE.img = null;
+  postJson('/api/view', { view }).catch(() => {});
+  syncViewUI();
+  await refreshAll();
+  if (STATE.items.length) {
+    const pick = STATE.items.find(i => !i.rendered || i.stale) || STATE.items[0];
+    selectItem(pick.name);
+  } else {
+    document.getElementById('resMsg').textContent = '';
+    setStatus(view === 'photos' ? 'No images found in folder. Pick a folder above and click Load.' : 'No videos found in selected folder.');
+  }
+}
+
 function switchTab(id, btn) {
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
-  if (!btn) btn = document.querySelector(`.tab[data-tab="${id}"]`);
+  const targetTab = (id === 'framing') ? STATE.view : id;
+  if (!btn) btn = document.querySelector(`.tab[data-tab="${targetTab}"]`);
   if (btn) btn.classList.add('active');
-  document.getElementById('tab-' + id).classList.add('active');
+  const paneId = (id === 'photos' || id === 'videos') ? 'framing' : id;
+  document.getElementById('tab-' + paneId).classList.add('active');
+  if (id === 'desktop') loadDesktopTab();
+  if (id === 'rgb') loadRgbTab();
   if (id === 'monitors') loadMonitorsTab();
   if (id === 'aifill') refreshAiTab();
 }
@@ -465,44 +1255,70 @@ function switchTab(id, btn) {
 function openTab(id) { switchTab(id, null); }
 
 async function openFolder(which) {
-  const { ok, data } = await postJson('/api/open-folder', { which });
+  const { ok, data } = await postJson('/api/open-folder', {
+    which, view: STATE.view, folder: activeFolder()
+  });
   if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Could not open folder'), 'err');
   else setStatus(data.message, 'ok');
 }
 
 async function init() {
-  const r = await fetch('/api/init');
-  const d = await r.json();
-  STATE.layout = d.layout;
-  STATE.items = d.items;
-  STATE.kit = d.kit || {};
-  STATE.config = d.config || {};
-  document.getElementById('aiPrompt').value = d.prompt || '';
-  syncAiConfigUI();
-  renderList();
-  updateSrcLabel();
+  const params = new URLSearchParams(window.location.search);
+  const vParam = params.get('view');
+  if (vParam === 'photos' || vParam === 'videos') {
+    STATE.view = vParam;
+  } else {
+    try {
+      const r = await fetch('/api/init');
+      const d = await r.json();
+      STATE.config = d.config || {};
+      STATE.view = (STATE.config.last_view === 'videos') ? 'videos' : 'photos';
+    } catch { STATE.view = 'photos'; }
+  }
+  switchTab('framing', document.querySelector(`.tab[data-tab="${STATE.view}"]`));
+  syncViewUI();
+  await refreshAll();
   if (STATE.items.length) {
-    const pick = STATE.items.find(i => !i.rendered) || STATE.items[0];
+    const pick = STATE.items.find(i => !i.rendered || i.stale) || STATE.items[0];
     selectItem(pick.name);
+  } else if (STATE.view === 'photos') {
+    setStatus('Select a static wallpapers folder above to begin.');
   }
 }
 
 async function refreshAll() {
   const curName = STATE.cur ? STATE.cur.name : null;
-  const r = await fetch('/api/init');
-  const d = await r.json();
-  STATE.layout = d.layout;
-  STATE.items = d.items;
-  STATE.kit = d.kit || {};
-  STATE.config = d.config || {};
-  syncAiConfigUI();
+  if (STATE.view === 'photos') {
+    const q = STATE.photoFolder ? `?folder=${encodeURIComponent(STATE.photoFolder)}` : '';
+    const r = await fetch('/api/photos/init' + q);
+    const d = await r.json();
+    STATE.layout = d.layout;
+    STATE.photoFolder = d.folder || '';
+    STATE.isDefaultPhotos = (d.is_default !== false);
+    STATE.items = d.items || [];
+    document.getElementById('folderInput').value = STATE.photoFolder;
+  } else {
+    const q = STATE.videoFolder ? `?folder=${encodeURIComponent(STATE.videoFolder)}` : '';
+    const r = await fetch('/api/init' + q);
+    const d = await r.json();
+    STATE.layout = d.layout;
+    STATE.videoFolder = d.folder || '';
+    STATE.isLively = (d.is_lively !== false);
+    STATE.items = d.items || [];
+    STATE.kit = d.kit || {};
+    STATE.config = d.config || {};
+    document.getElementById('folderInput').value = STATE.videoFolder;
+    document.getElementById('aiPrompt').value = d.prompt || '';
+    syncAiConfigUI();
+  }
+  syncViewUI();
   renderList();
   updateSrcLabel();
   if (curName) {
     const found = STATE.items.find(i => i.name === curName);
     if (found) STATE.cur = found;
   }
-  refreshAiTab();
+  if (STATE.view === 'videos') refreshAiTab();
   drawAll();
 }
 
@@ -510,7 +1326,8 @@ function updateSrcLabel() {
   if (!STATE.layout) return;
   const mn = STATE.layout.mainName || 'MAIN';
   const others = (STATE.layout.monitors || []).filter(m => m.name !== mn).map(m => m.name).join(', ') || 'Side';
-  document.getElementById('srcLabel').textContent = `Source Video (Gold = ${mn}, Cyan = ${others})`;
+  const kind = STATE.view === 'photos' ? 'Source Image' : 'Source Video';
+  document.getElementById('srcLabel').textContent = `${kind} (Gold = ${mn}, Cyan = ${others})`;
 }
 
 function syncAiConfigUI() {
@@ -541,12 +1358,25 @@ function renderList() {
     div.className = 'item' + (STATE.cur && STATE.cur.name === it.name ? ' active' : '');
     div.onclick = () => selectItem(it.name);
     let badges = '';
-    if (!it.rendered) badges += '<span class="badge b-new">NEW</span>';
-    if (it.framing) {
-      if (it.framing.fill === 'ai') badges += '<span class="badge b-ai">AI</span>';
-      else badges += `<span class="badge b-fr">${it.framing.fill || 'framed'}</span>`;
+    if (STATE.view === 'photos') {
+      if (it.rendered && !it.stale) {
+        badges += '<span class="badge b-fr">rendered</span>';
+      } else if (it.framing) {
+        badges += `<span class="badge b-stale">${it.stale ? 'edited' : 'framed'}</span>`;
+      } else {
+        badges += '<span class="badge b-new">new</span>';
+      }
+      if (it.framing) {
+        badges += `<span class="badge b-pl">${it.framing.fill || 'framed'}</span>`;
+      }
     } else {
-      badges += '<span class="badge b-pl">plain</span>';
+      if (!it.rendered) badges += '<span class="badge b-new">NEW</span>';
+      if (it.framing) {
+        if (it.framing.fill === 'ai') badges += '<span class="badge b-ai">AI</span>';
+        else badges += `<span class="badge b-fr">${it.framing.fill || 'framed'}</span>`;
+      } else {
+        badges += '<span class="badge b-pl">plain</span>';
+      }
     }
     div.innerHTML = `<span class="nm" title="${it.name}">${it.name}</span><span class="badges">${badges}</span>`;
     el.appendChild(div);
@@ -562,15 +1392,17 @@ function selectItem(name) {
   if (it.framing && it.framing.main_window) {
     const parts = String(it.framing.main_window).split(',').map(Number);
     STATE.x0 = parts[0]; STATE.y0 = parts[1]; STATE.w = parts[2];
-    STATE.mode = it.framing.fill || 'mirror';
+    STATE.mode = it.framing.fill || (STATE.view === 'photos' ? 'black' : 'mirror');
   } else {
     STATE.mode = 'plain';
     STATE.x0 = 0.22; STATE.y0 = 0.25; STATE.w = 0.563;
   }
   syncControls();
   loadFrame();
-  loadAiPreviewForCurrent();
-  refreshAiTab();
+  if (STATE.view === 'videos') {
+    loadAiPreviewForCurrent();
+    refreshAiTab();
+  }
 }
 
 function loadAiPreviewForCurrent() {
@@ -614,10 +1446,11 @@ function onModeChange() {
   if (STATE.mode !== 'plain' && STATE.cur && !STATE.cur.framing) {
     const c = computeCrops('plain');
     const mm = c.find(x => x.m.name === STATE.layout.mainName);
+    const zb = zoomBounds();
     if (mm) {
       STATE.x0 = mm.cx / STATE.vw;
       STATE.y0 = mm.cy / STATE.vh;
-      STATE.w = Math.min(0.95, Math.max(0.35, mm.cw / STATE.vw));
+      STATE.w = Math.min(zb.max, Math.max(zb.min, mm.cw / STATE.vw));
     }
   }
   syncControls();
@@ -639,7 +1472,7 @@ function onZoom(val) {
 }
 
 function resetCenter() {
-  if (STATE.mode === 'plain') { STATE.mode = 'mirror'; syncControls(); }
+  if (STATE.mode === 'plain') { STATE.mode = (STATE.view === 'photos' ? 'black' : 'mirror'); syncControls(); }
   const mm = STATE.layout.monitors.find(m => m.name === STATE.layout.mainName);
   const aspect = mm.physH / mm.physW;
   const hFrac = (STATE.w * STATE.vw * aspect) / STATE.vh;
@@ -648,12 +1481,55 @@ function resetCenter() {
   drawAll();
 }
 
+function applyFitPreset(kind) {
+  if (!STATE.img || !STATE.layout) return;
+  const lay = STATE.layout;
+  const mm = lay.monitors.find(m => m.name === lay.mainName) || lay.monitors[0];
+  const k = (kind === 'contain')
+    ? Math.max(STATE.vw / lay.bbox.w, STATE.vh / lay.bbox.h)
+    : Math.min(STATE.vw / lay.bbox.w, STATE.vh / lay.bbox.h);
+  const vx0 = lay.bbox.x + (lay.bbox.w - STATE.vw / k) / 2;
+  const vy0 = lay.bbox.y + (lay.bbox.h - STATE.vh / k) / 2;
+  const cx = (mm.physicalX - vx0) * k;
+  const cy = (mm.physicalY - vy0) * k;
+  const cw = mm.physW * k;
+  const zb = zoomBounds();
+  STATE.mode = 'black';
+  STATE.w = Math.min(zb.max, Math.max(zb.min, cw / STATE.vw));
+  STATE.x0 = cx / STATE.vw;
+  STATE.y0 = cy / STATE.vh;
+  syncControls();
+  drawAll();
+}
+
+function fillBothPhoto() { applyFitPreset('cover'); }
+function fitWholePhoto() { applyFitPreset('contain'); }
+
 async function loadFrame() {
   if (!STATE.cur) return;
+  if (STATE.view === 'photos') {
+    setStatus(`Loading image ${STATE.cur.name}...`);
+    const resp = await fetch(`/api/photo?folder=${encodeURIComponent(STATE.photoFolder)}&name=${encodeURIComponent(STATE.cur.name)}`);
+    if (!resp.ok) { setStatus('Failed to load image: ' + await resp.text(), 'err'); return; }
+    STATE.vw = parseInt(resp.headers.get('X-Image-Width') || '3840', 10);
+    STATE.vh = parseInt(resp.headers.get('X-Image-Height') || '2160', 10);
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      STATE.img = img;
+      URL.revokeObjectURL(url);
+      document.getElementById('resMsg').textContent = `Source: ${STATE.vw}x${STATE.vh}`;
+      setStatus(`Ready: ${STATE.cur.name}`);
+      drawAll();
+    };
+    img.src = url;
+    return;
+  }
   const t = parseFloat(document.getElementById('time').value) || 0;
   document.getElementById('timeVal').textContent = t.toFixed(1) + 's';
   setStatus(`Loading frame for ${STATE.cur.name}...`);
-  const resp = await fetch(`/api/frame?name=${encodeURIComponent(STATE.cur.name)}&at=${t}`);
+  const resp = await fetch(`/api/frame?folder=${encodeURIComponent(STATE.videoFolder)}&name=${encodeURIComponent(STATE.cur.name)}&at=${t}`);
   if (!resp.ok) { setStatus('Failed to load frame: ' + await resp.text(), 'err'); return; }
   STATE.vw = parseInt(resp.headers.get('X-Video-Width') || '3840', 10);
   STATE.vh = parseInt(resp.headers.get('X-Video-Height') || '2160', 10);
@@ -708,7 +1584,10 @@ function drawAll() {
   const padT = Math.max(0, -Math.min(...crops.map(c => c.cy)));
   const padR = Math.max(0, Math.max(...crops.map(c => c.cx + c.cw)) - STATE.vw);
   const padB = Math.max(0, Math.max(...crops.map(c => c.cy + c.ch)) - STATE.vh);
+  const padR = Math.max(0, Math.max(...crops.map(c => c.cx + c.cw)) - STATE.vw);
+  const padB = Math.max(0, Math.max(...crops.map(c => c.cy + c.ch)) - STATE.vh);
   const hint = document.getElementById('overflowHint');
+  const srcWord = STATE.view === 'photos' ? 'source image' : 'source video';
   if (padL + padT + padR + padB > 4) {
     if (STATE.mode === 'ai' && !(STATE.cur && STATE.cur.has_ai)) {
       hint.innerHTML = `<span class="warn-pill">No AI fill yet &mdash; renders mirror fallback until generated in AI Backdrops</span>`;
@@ -716,7 +1595,7 @@ function drawAll() {
       hint.innerHTML = `<span class="warn-pill">Extends past source edge (${STATE.mode} fill active)</span>`;
     }
   } else {
-    hint.innerHTML = `<span class="ok-pill">100% inside source video (no fill needed)</span>`;
+    hint.innerHTML = `<span class="ok-pill">100% inside ${srcWord} (no fill needed)</span>`;
   }
 }
 
@@ -777,6 +1656,8 @@ function drawPreview(crops) {
   const iw = STATE.img.naturalWidth, ih = STATE.img.naturalHeight;
   const padL = Math.max(0, -Math.min(...crops.map(c => c.cx)));
   const padT = Math.max(0, -Math.min(...crops.map(c => c.cy)));
+  const padR = Math.max(0, Math.max(...crops.map(c => c.cx + c.cw)) - STATE.vw);
+  const padB = Math.max(0, Math.max(...crops.map(c => c.cy + c.ch)) - STATE.vh);
   const kitEntry = STATE.cur ? STATE.kit[STATE.cur.name] : null;
 
   for (const c of crops) {
@@ -794,11 +1675,15 @@ function drawPreview(crops) {
     const imgW = (STATE.vw / c.cw) * dw, imgH = (STATE.vh / c.ch) * dh;
 
     if (STATE.mode === 'mirror') {
+      const inX = imgW * 0.01, inY = imgH * 0.01;
       for (const tx of [-1, 0, 1]) {
         for (const ty of [-1, 0, 1]) {
           if (tx === 0 && ty === 0) continue;
           ctx.save();
-          ctx.translate(imgX + (tx === 0 ? 0 : (tx < 0 ? 0 : 2 * imgW)), imgY + (ty === 0 ? 0 : (ty < 0 ? 0 : 2 * imgH)));
+          ctx.translate(
+            imgX + (tx === 0 ? 0 : (tx < 0 ? inX : 2 * imgW - inX)),
+            imgY + (ty === 0 ? 0 : (ty < 0 ? inY : 2 * imgH - inY))
+          );
           ctx.scale(tx !== 0 ? -1 : 1, ty !== 0 ? -1 : 1);
           ctx.drawImage(STATE.img, 0, 0, iw, ih, 0, 0, imgW, imgH);
           ctx.restore();
@@ -827,7 +1712,59 @@ function drawPreview(crops) {
 
     ctx.drawImage(STATE.img, imgX, imgY, imgW, imgH);
 
-    if (STATE.mode === 'fade') {
+    if (STATE.mode === 'mirror') {
+      const ovW = imgW * 0.05, ovH = imgH * 0.05;
+      const inW = iw * 0.01, inH = ih * 0.01;
+      const bands = 6;
+      if (padL > 0 && imgX > dx - ovW) {
+        for (let b = 0; b < bands; b++) {
+          const x0 = imgX + (ovW * b) / bands, w = ovW / bands;
+          ctx.save();
+          ctx.globalAlpha = 1 - (b + 0.5) / bands;
+          ctx.beginPath(); ctx.rect(x0, imgY, w + 0.5, imgH); ctx.clip();
+          ctx.translate(imgX + imgW * 0.01, imgY);
+          ctx.scale(-1, 1);
+          ctx.drawImage(STATE.img, inW, 0, iw - inW, ih, 0, 0, imgW, imgH);
+          ctx.restore();
+        }
+      }
+      if (padR > 0 && imgX + imgW < dx + dw + ovW) {
+        for (let b = 0; b < bands; b++) {
+          const x0 = imgX + imgW - (ovW * (b + 1)) / bands, w = ovW / bands;
+          ctx.save();
+          ctx.globalAlpha = 1 - (b + 0.5) / bands;
+          ctx.beginPath(); ctx.rect(x0, imgY, w + 0.5, imgH); ctx.clip();
+          ctx.translate(imgX + 2 * imgW - imgW * 0.01, imgY);
+          ctx.scale(-1, 1);
+          ctx.drawImage(STATE.img, 0, 0, iw - inW, ih, 0, 0, imgW, imgH);
+          ctx.restore();
+        }
+      }
+      if (padT > 0 && imgY > dy - ovH) {
+        for (let b = 0; b < bands; b++) {
+          const y0 = imgY + (ovH * b) / bands, h = ovH / bands;
+          ctx.save();
+          ctx.globalAlpha = 1 - (b + 0.5) / bands;
+          ctx.beginPath(); ctx.rect(imgX, y0, imgW, h + 0.5); ctx.clip();
+          ctx.translate(imgX, imgY + imgH * 0.01);
+          ctx.scale(1, -1);
+          ctx.drawImage(STATE.img, 0, inH, iw, ih - inH, 0, 0, imgW, imgH);
+          ctx.restore();
+        }
+      }
+      if (padB > 0 && imgY + imgH < dy + dh + ovH) {
+        for (let b = 0; b < bands; b++) {
+          const y0 = imgY + imgH - (ovH * (b + 1)) / bands, h = ovH / bands;
+          ctx.save();
+          ctx.globalAlpha = 1 - (b + 0.5) / bands;
+          ctx.beginPath(); ctx.rect(imgX, y0, imgW, h + 0.5); ctx.clip();
+          ctx.translate(imgX, imgY + 2 * imgH - imgH * 0.01);
+          ctx.scale(1, -1);
+          ctx.drawImage(STATE.img, 0, 0, iw, ih - inH, 0, 0, imgW, imgH);
+          ctx.restore();
+        }
+      }
+    } else if (STATE.mode === 'fade') {
       const fW = imgW * 0.15;
       const gL = ctx.createLinearGradient(imgX, 0, imgX + fW, 0);
       gL.addColorStop(0, 'rgba(0,0,0,1)'); gL.addColorStop(1, 'rgba(0,0,0,0)');
@@ -854,10 +1791,11 @@ const srcCv = document.getElementById('srcCanvas');
 srcCv.addEventListener('mousedown', e => {
   if (!STATE.img) return;
   if (STATE.mode === 'plain') {
-    STATE.mode = 'mirror';
+    STATE.mode = (STATE.view === 'photos' ? 'black' : 'mirror');
     const c = computeCrops('plain');
     const mm = c.find(x => x.m.name === STATE.layout.mainName);
-    STATE.x0 = mm.cx / STATE.vw; STATE.y0 = mm.cy / STATE.vh; STATE.w = Math.min(0.95, Math.max(0.35, mm.cw / STATE.vw));
+    const zb = zoomBounds();
+    STATE.x0 = mm.cx / STATE.vw; STATE.y0 = mm.cy / STATE.vh; STATE.w = Math.min(zb.max, Math.max(zb.min, mm.cw / STATE.vw));
     syncControls();
   }
   dragging = true;
@@ -877,7 +1815,8 @@ window.addEventListener('mouseup', () => { dragging = false; });
 srcCv.addEventListener('wheel', e => {
   e.preventDefault();
   if (STATE.mode === 'plain') onModeChange();
-  const nw = Math.min(0.95, Math.max(0.35, STATE.w + (e.deltaY > 0 ? 0.015 : -0.015)));
+  const zb = zoomBounds();
+  const nw = Math.min(zb.max, Math.max(zb.min, STATE.w + (e.deltaY > 0 ? 0.015 : -0.015)));
   document.getElementById('zoom').value = nw;
   onZoom(nw);
 }, { passive: false });
@@ -889,28 +1828,310 @@ async function postJson(url, payload) {
   return { ok: r.ok, data: await r.json() };
 }
 
+async function setFolderFromInput() {
+  const folder = document.getElementById('folderInput').value.trim();
+  if (!folder) return;
+  const ep = STATE.view === 'photos' ? '/api/photos/folder' : '/api/videos/folder';
+  setStatus(`Loading ${STATE.view} folder...`);
+  const { ok, data } = await postJson(ep, { folder });
+  if (!ok || !data.ok) { setStatus('Error: ' + (data.error || 'Invalid folder'), 'err'); return; }
+  if (STATE.view === 'photos') STATE.photoFolder = data.folder;
+  else { STATE.videoFolder = data.folder; STATE.isLively = (data.is_lively !== false); }
+  STATE.cur = null;
+  STATE.img = null;
+  await refreshAll();
+  if (STATE.items.length) selectItem((STATE.items.find(i => !i.rendered || i.stale) || STATE.items[0]).name);
+  setStatus(`Loaded ${STATE.items.length} file(s).`, 'ok');
+}
+
+async function browseActiveFolder() {
+  const isP = STATE.view === 'photos';
+  const ep = isP ? '/api/photos/browse' : '/api/videos/browse';
+  setStatus(`Choose your ${STATE.view} folder in the Windows dialog...`);
+  const { ok, data } = await postJson(ep, { initial: activeFolder() });
+  if (!ok || !data.ok) { setStatus('Error: ' + (data.error || 'Could not browse'), 'err'); return; }
+  if (data.cancelled) { setStatus('Folder selection cancelled.'); return; }
+  if (isP) STATE.photoFolder = data.folder;
+  else { STATE.videoFolder = data.folder; STATE.isLively = (data.is_lively !== false); }
+  STATE.cur = null;
+  STATE.img = null;
+  await refreshAll();
+  if (STATE.items.length) selectItem((STATE.items.find(i => !i.rendered || i.stale) || STATE.items[0]).name);
+  setStatus(`Loaded ${STATE.items.length} file(s) from ${activeFolder()}.`, 'ok');
+}
+
+async function resetDefaultPhotosFolder() {
+  if (STATE.view !== 'photos') return;
+  const { ok, data } = await postJson('/api/photos/reset-default', {});
+  if (!ok || !data.ok) { setStatus('Error: ' + (data.error || 'Failed'), 'err'); return; }
+  STATE.photoFolder = data.folder;
+  STATE.isDefaultPhotos = true;
+  STATE.cur = null;
+  STATE.img = null;
+  await refreshAll();
+  if (STATE.items.length) selectItem((STATE.items.find(i => !i.rendered || i.stale) || STATE.items[0]).name);
+  setStatus('Switched back to WallpaperSuite default photos folder.', 'ok');
+}
+
+async function resetLivelyFolder() {
+  if (STATE.view !== 'videos') return;
+  const { ok, data } = await postJson('/api/videos/reset-lively', {});
+  if (!ok || !data.ok) { setStatus('Error: ' + (data.error || 'Failed'), 'err'); return; }
+  STATE.videoFolder = data.folder;
+  STATE.isLively = true;
+  STATE.cur = null;
+  STATE.img = null;
+  await refreshAll();
+  if (STATE.items.length) selectItem((STATE.items.find(i => !i.rendered) || STATE.items[0]).name);
+  setStatus('Switched back to WallpaperSuite default videos folder.', 'ok');
+}
+
+async function playSingleVideo(fromDesk) {
+  const name = STATE.cur ? STATE.cur.name : '';
+  if (!fromDesk && !name) return;
+  setStatus(name ? `Starting single video wallpaper (${name})...` : 'Starting single video wallpaper...');
+  const payload = {
+    mode: 'video_single',
+    folder: STATE.videoFolder,
+    video: name,
+    video_interval_min: parseInt(document.getElementById('vidIntervalSelect').value || '30', 10),
+    video_shuffle: document.getElementById('vidShuffleChk').checked,
+    pause_on_fullscreen: document.getElementById('vidPauseFsChk').checked,
+    free_vram_on_game: document.getElementById('vidFreeGameChk').checked,
+  };
+  if (!fromDesk && STATE.cur && STATE.view === 'videos') {
+    payload.save_mode = STATE.mode;
+    payload.main_window = `${STATE.x0.toFixed(4)},${STATE.y0.toFixed(4)},${STATE.w.toFixed(4)}`;
+  }
+  const { ok, data } = await postJson('/api/playback/video-start', payload);
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed starting video engine'), 'err');
+  else { setStatus(data.message || 'Video wallpaper running!', 'ok'); if (document.getElementById('tab-desktop').classList.contains('active')) loadDesktopTab(); }
+}
+
+async function startVideoRotation(fromDesk) {
+  setStatus('Starting video wallpaper rotation...');
+  const payload = {
+    mode: 'video_rotation',
+    folder: STATE.videoFolder,
+    video: STATE.cur && STATE.view === 'videos' ? STATE.cur.name : '',
+    video_interval_min: parseInt(document.getElementById('vidIntervalSelect').value || '30', 10),
+    video_shuffle: document.getElementById('vidShuffleChk').checked,
+    pause_on_fullscreen: document.getElementById('vidPauseFsChk').checked,
+    free_vram_on_game: document.getElementById('vidFreeGameChk').checked,
+  };
+  const { ok, data } = await postJson('/api/playback/video-start', payload);
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed starting rotation'), 'err');
+  else { setStatus(data.message || 'Video rotation started!', 'ok'); if (document.getElementById('tab-desktop').classList.contains('active')) loadDesktopTab(); }
+}
+
+async function controlVideoEngine(action) {
+  const { ok, data } = await postJson('/api/playback/video-control', { action });
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Command failed'), 'err');
+  else { setStatus(data.message || 'Done!', 'ok'); await loadDesktopTab(); }
+}
+
+async function loadDesktopTab() {
+  try {
+    const r = await fetch('/api/playback/state');
+    const d = await r.json();
+    if (!d.ok) return;
+    const st = d.state || {}, eng = d.engine || {};
+    document.getElementById('photoFitSelect').value = String(st.photo_fit || 5);
+    document.getElementById('photoIntervalSelect').value = String(st.photo_interval_min || 1);
+    document.getElementById('photoShuffleChk').checked = (st.photo_shuffle !== false);
+    document.getElementById('vidIntervalSelect').value = String(st.video_interval_min || 30);
+    document.getElementById('vidShuffleChk').checked = (st.video_shuffle !== false);
+    document.getElementById('vidPauseFsChk').checked = (st.pause_on_fullscreen !== false);
+    document.getElementById('vidFreeGameChk').checked = (st.free_vram_on_game !== false);
+    document.getElementById('ssEnabledChk').checked = !!st.screensaver_enabled;
+    document.getElementById('ssTimeoutSelect').value = String(st.screensaver_timeout_min || 10);
+    const engTxt = eng.running
+      ? `mpv Running (${eng.mpv_mb ? eng.mpv_mb + ' MB RAM' : 'PID ' + eng.pid}${eng.paused ? ', Paused' : ''})`
+      : 'Stopped (0 MB video RAM)';
+    document.getElementById('deskLiveStatus').innerHTML =
+      `<b>Mode:</b> <code>${st.mode || 'photo_slideshow'}</code> &nbsp;|&nbsp; <b>Video Engine:</b> ${engTxt}` +
+      (st.video_active ? ` &nbsp;|&nbsp; <b>Active Video:</b> <code>${st.video_active}</code>` : '');
+  } catch {}
+}
+
+async function applyDesktopPhotoSlideshow() {
+  setStatus('Applying Windows photo slideshow...');
+  const payload = {
+    folder: STATE.photoFolder,
+    fit: parseInt(document.getElementById('photoFitSelect').value || '5', 10),
+    interval_min: parseInt(document.getElementById('photoIntervalSelect').value || '1', 10),
+    shuffle: document.getElementById('photoShuffleChk').checked,
+  };
+  const { ok, data } = await postJson('/api/playback/photo-slideshow', payload);
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else { setStatus(data.message, 'ok'); await loadDesktopTab(); }
+}
+
+async function saveScreensaverSettings() {
+  const payload = {
+    screensaver_enabled: document.getElementById('ssEnabledChk').checked,
+    screensaver_timeout_min: parseInt(document.getElementById('ssTimeoutSelect').value || '10', 10),
+  };
+  const { ok, data } = await postJson('/api/playback/screensaver', payload);
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else { setStatus(data.message, 'ok'); await loadDesktopTab(); }
+}
+
+async function testScreensaverNow() {
+  const payload = {
+    screensaver_enabled: document.getElementById('ssEnabledChk').checked,
+    screensaver_timeout_min: parseInt(document.getElementById('ssTimeoutSelect').value || '10', 10),
+    test: true,
+  };
+  const { ok, data } = await postJson('/api/playback/screensaver', payload);
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else setStatus(data.message, 'ok');
+}
+
+async function loadRgbTab() {
+  const nm = STATE.cur ? STATE.cur.name : '';
+  document.getElementById('rgbCurName').textContent = nm || 'Select a wallpaper on the left';
+  try {
+    const r = await fetch(`/api/rgb/config?name=${encodeURIComponent(nm)}`);
+    const d = await r.json();
+    if (!d.ok) return;
+    const cfg = d.config || {};
+    document.getElementById('rgbPastelSlider').value = String(cfg.pastel_strength ?? 0.5);
+    document.getElementById('rgbPastelVal').textContent = Math.round((cfg.pastel_strength ?? 0.5) * 100) + '%';
+    document.getElementById('rgbFallbackPicker').value = '#' + (cfg.fallback_hex || 'aa60ff');
+    if (d.override && d.override.palette && d.override.palette.length) {
+      const p = d.override.palette;
+      document.getElementById('rgbOv1').value = '#' + p[0].hex;
+      document.getElementById('rgbOv2').value = '#' + (p[1] ? p[1].hex : p[0].hex);
+      document.getElementById('rgbOv3').value = '#' + (p[2] ? p[2].hex : (p[1] ? p[1].hex : p[0].hex));
+    }
+    if (nm) await previewCurrentRgb();
+  } catch {}
+}
+
+async function saveRgbSettings() {
+  const payload = {
+    pastel_strength: parseFloat(document.getElementById('rgbPastelSlider').value),
+    fallback_hex: document.getElementById('rgbFallbackPicker').value,
+  };
+  const { ok, data } = await postJson('/api/rgb/config', payload);
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else { setStatus(data.message, 'ok'); if (STATE.cur) await previewCurrentRgb(); }
+}
+
+async function previewCurrentRgb() {
+  if (!STATE.cur) return;
+  const box = document.getElementById('rgbSwatches');
+  box.innerHTML = '<span style="color:var(--muted);font-size:12px;">Sampling colours...</span>';
+  const { ok, data } = await postJson('/api/rgb/preview', {
+    view: STATE.view, folder: activeFolder(), name: STATE.cur.name, path: STATE.cur.path
+  });
+  if (!ok || !data.ok) {
+    box.innerHTML = `<span class="err-pill">${data.error || 'Preview failed'}</span>`;
+    return;
+  }
+  const labels = ['Primary (RAM + Side)', 'Wave 1 (Keys + Fans)', 'Wave 2', 'Wave 3'];
+  const all = [data.primary, ...(data.secondaries || [])];
+  box.innerHTML = all.slice(0, 4).map((hx, idx) =>
+    `<span class="swatch"><span class="swatch-dot" style="background:#${hx}"></span><b>${labels[idx] || 'Accent'}</b> <code>#${hx}</code></span>`
+  ).join('') + (data.override ? ' <span class="badge b-fr">Custom Override</span>' : '');
+  document.getElementById('rgbOv1').value = '#' + data.primary;
+  if (all[1]) document.getElementById('rgbOv2').value = '#' + all[1];
+  if (all[2]) document.getElementById('rgbOv3').value = '#' + all[2];
+}
+
+async function saveRgbOverride() {
+  if (!STATE.cur) return;
+  const payload = {
+    name: STATE.cur.file || STATE.cur.name,
+    colours: [
+      document.getElementById('rgbOv1').value,
+      document.getElementById('rgbOv2').value,
+      document.getElementById('rgbOv3').value,
+    ],
+  };
+  const { ok, data } = await postJson('/api/rgb/override', payload);
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else { setStatus(data.message, 'ok'); await previewCurrentRgb(); }
+}
+
+async function clearRgbOverride() {
+  if (!STATE.cur) return;
+  const { ok, data } = await postJson('/api/rgb/override', { name: STATE.cur.file || STATE.cur.name, clear: true });
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else { setStatus(data.message, 'ok'); await previewCurrentRgb(); }
+}
+
+async function syncRgbNow() {
+  setStatus('Syncing RGB hardware...');
+  const { ok, data } = await postJson('/api/rgb/sync-now', { path: STATE.cur ? STATE.cur.path : '' });
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Sync failed'), 'err');
+  else setStatus(data.message, 'ok');
+}
+
+async function cleanUnusedPhotos() {
+  if (STATE.view !== 'photos') return;
+  setStatus('Cleaning unused *_span files from Spanned\\...');
+  const { ok, data } = await postJson('/api/photos/clean', { folder: STATE.photoFolder });
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Cleanup failed'), 'err');
+  else { setStatus(data.message, 'ok'); await refreshAll(); }
+}
+
 async function saveCurrent(alsoRender) {
   if (!STATE.cur) return;
   const payload = {
     name: STATE.cur.name, mode: STATE.mode,
-    main_window: `${STATE.x0.toFixed(4)},${STATE.y0.toFixed(4)},${STATE.w.toFixed(4)}`
+    main_window: `${STATE.x0.toFixed(4)},${STATE.y0.toFixed(4)},${STATE.w.toFixed(4)}`,
+    folder: activeFolder()
   };
   setStatus(alsoRender ? `Saving & rendering ${STATE.cur.name}...` : `Saving framing for ${STATE.cur.name}...`);
-  const { ok, data } = await postJson(alsoRender ? '/api/render' : '/api/save', payload);
+  const url = STATE.view === 'photos'
+    ? (alsoRender ? '/api/photos/render' : '/api/photos/save')
+    : (alsoRender ? '/api/render' : '/api/save');
+  const { ok, data } = await postJson(url, payload);
   if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
   else { setStatus(data.message || 'Done!', 'ok'); await refreshAll(); }
 }
 
 async function renderAllNew() {
-  setStatus('Rendering all unrendered wallpapers from Originals...');
-  const { ok, data } = await postJson('/api/render-new', {});
+  if (STATE.view === 'photos') {
+    setStatus('Rendering new & edited photos...');
+    const { ok, data } = await postJson('/api/photos/render-new', { folder: STATE.photoFolder });
+    if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+    else { setStatus(data.message, 'ok'); await refreshAll(); }
+    return;
+  }
+  setStatus('Rendering unrendered videos...');
+  const { ok, data } = await postJson('/api/render-new', { folder: STATE.videoFolder });
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else { setStatus(data.message, 'ok'); await refreshAll(); }
+}
+
+async function applySlideshowFolder() {
+  if (STATE.view !== 'photos') return;
+  setStatus('Rendering any new/edited photos and setting Windows Span slideshow...');
+  const { ok, data } = await postJson('/api/photos/apply-slideshow', { folder: STATE.photoFolder });
+  if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
+  else { setStatus(data.message, 'ok'); await refreshAll(); }
+}
+
+async function applyWallpaperNow() {
+  if (!STATE.cur || STATE.view !== 'photos') return;
+  setStatus(`Rendering & setting ${STATE.cur.name} as Windows Span wallpaper...`);
+  const payload = {
+    folder: STATE.photoFolder,
+    name: STATE.cur.name,
+    mode: STATE.mode,
+    main_window: `${STATE.x0.toFixed(4)},${STATE.y0.toFixed(4)},${STATE.w.toFixed(4)}`
+  };
+  const { ok, data } = await postJson('/api/photos/apply', payload);
   if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
   else { setStatus(data.message, 'ok'); await refreshAll(); }
 }
 
 async function archiveCurrent() {
   if (!STATE.cur) return;
-  if (!confirm(`Archive "${STATE.cur.name}"? This moves the original to Archive/, removes its CustomSpan render, and deletes its framing entry.`)) return;
+  if (!confirm(`Archive "${STATE.cur.name}"? This moves the original to archive/, removes its spanned render, and deletes its framing entry.`)) return;
   setStatus(`Archiving ${STATE.cur.name}...`);
   const { ok, data } = await postJson('/api/archive', { name: STATE.cur.name });
   if (!ok || !data.ok) setStatus('Error: ' + (data.error || 'Failed'), 'err');
@@ -991,7 +2212,7 @@ async function generateAiOne(alsoRender) {
 
 async function renderAiOne() {
   if (!STATE.cur) return;
-  setStatus(`Rendering ${STATE.cur.name} with AI backdrop to CustomSpan...`);
+  setStatus(`Rendering ${STATE.cur.name} with AI backdrop to Spanned...`);
   const { ok, data } = await postJson('/api/render', {
     name: STATE.cur.name,
     mode: 'ai',
@@ -1146,13 +2367,61 @@ class Handler(BaseHTTPRequestHandler):
             self._write_all(raw)
             return
         if u.path == "/api/init":
+            qs = urllib.parse.parse_qs(u.query)
+            vfolder = (qs.get("folder") or [get_videos_dir()])[0].strip()
             self._send_json({
                 "layout": enrich_layout(),
-                "items": list_originals(),
+                "folder": vfolder,
+                "output_dir": video_output_dir(vfolder),
+                "is_lively": is_lively_videos_dir(vfolder),
+                "items": list_originals(vfolder),
                 "config": public_config(),
                 "kit": load_kit(),
                 "prompt": aifill.DEFAULT_PROMPT,
             })
+            return
+        if u.path == "/api/photos/init":
+            qs = urllib.parse.parse_qs(u.query)
+            folder = (qs.get("folder") or [get_static_dir()])[0].strip()
+            self._send_json({
+                "layout": enrich_layout(),
+                "folder": folder,
+                "is_default": is_default_photos_dir(folder),
+                "spanned_dir": static_spanned_dir(folder),
+                "items": list_static_photos(folder),
+            })
+            return
+        if u.path == "/api/playback/state":
+            self._send_json({"ok": True, "state": ve.load_state(), "engine": ve.get_status()})
+            return
+        if u.path == "/api/rgb/config":
+            qs = urllib.parse.parse_qs(u.query)
+            nm = (qs.get("name") or [""])[0]
+            ov = find_rgb_override(nm)
+            self._send_json({"ok": True, "config": load_rgb_config(), "override": ov[1] if ov else None})
+            return
+        if u.path == "/api/photo":
+            qs = urllib.parse.parse_qs(u.query)
+            folder = (qs.get("folder") or [get_static_dir()])[0].strip()
+            name = (qs.get("name") or [""])[0]
+            meta = get_photo_meta(folder, name)
+            if not meta:
+                self.send_error(404, "Image not found")
+                return
+            ff = sv.find_tool("ffmpeg")
+            cmd = [ff, "-hide_banner", "-loglevel", "error", "-i", meta["path"],
+                   "-vf", "scale='min(1600,iw)':-2", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1"]
+            r = subprocess.run(cmd, capture_output=True)
+            if r.returncode != 0 or not r.stdout:
+                self.send_error(500, r.stderr.decode("utf-8", "ignore")[-300:])
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(r.stdout)))
+            self.send_header("X-Image-Width", str(meta["vw"]))
+            self.send_header("X-Image-Height", str(meta["vh"]))
+            self.end_headers()
+            self._write_all(r.stdout)
             return
         if u.path == "/api/monitors":
             self._send_json({
@@ -1181,9 +2450,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/api/frame":
             qs = urllib.parse.parse_qs(u.query)
+            vfolder = (qs.get("folder") or [get_videos_dir()])[0].strip()
             name = (qs.get("name") or [""])[0]
             at = float((qs.get("at") or ["3"])[0])
-            meta = get_video_meta(name)
+            meta = get_video_meta(name, vfolder)
             if not meta:
                 self.send_error(404, "Video not found")
                 return
@@ -1207,20 +2477,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def _apply_save(self, body):
+        folder = (body.get("folder") or get_videos_dir()).strip()
         name = body.get("name", "")
         mode = body.get("mode", "plain")
         mwin = body.get("main_window", "")
-        if not name or not find_video_path(name):
+        if not name or not find_video_path(name, folder):
             return False, "Video not found"
-        fr = load_framing()
+        fr = load_framing(folder)
         if mode == "plain":
             fr.pop(name, None)
         else:
             entry = {"main_window": mwin, "fill": mode}
-            if mode == "ai":
+            if mode == "ai" and is_lively_videos_dir(folder):
                 entry["fallback"] = fr.get(name, {}).get("fallback", "mirror")
             fr[name] = entry
-        save_framing(fr)
+        save_framing(fr, folder)
         return True, f"Saved framing for {name} ({mode})."
 
     def do_POST(self):
@@ -1236,6 +2507,45 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
 
         try:
+            if u.path == "/api/view":
+                v = "videos" if (body.get("view") == "videos") else "photos"
+                sv.save_config({"last_view": v}, local=True)
+                self._send_json({"ok": True, "view": v})
+                return
+
+            if u.path == "/api/videos/folder":
+                folder = (body.get("folder") or "").strip().strip('"')
+                if not folder or not os.path.isdir(folder):
+                    self._send_json({"ok": False, "error": f"Folder not found: {folder}"}, 400)
+                    return
+                sv.save_config({"videos_dir": folder}, local=True)
+                self._send_json({
+                    "ok": True, "folder": folder, "output_dir": video_output_dir(folder),
+                    "is_lively": is_lively_videos_dir(folder), "items": list_originals(folder),
+                })
+                return
+
+            if u.path == "/api/videos/browse":
+                chosen = browse_folder_dialog((body.get("initial") or get_videos_dir()).strip())
+                if not chosen:
+                    self._send_json({"ok": True, "cancelled": True})
+                    return
+                sv.save_config({"videos_dir": chosen}, local=True)
+                self._send_json({
+                    "ok": True, "cancelled": False, "folder": chosen, "output_dir": video_output_dir(chosen),
+                    "is_lively": is_lively_videos_dir(chosen), "items": list_originals(chosen),
+                })
+                return
+
+            if u.path == "/api/videos/reset-lively":
+                folder = get_dirs()[1]
+                sv.save_config({"videos_dir": folder}, local=True)
+                self._send_json({
+                    "ok": True, "folder": folder, "output_dir": video_output_dir(folder),
+                    "is_lively": True, "items": list_originals(folder),
+                })
+                return
+
             if u.path == "/api/save":
                 ok, msg = self._apply_save(body)
                 self._send_json({"ok": ok, "message": msg, "error": None if ok else msg}, 200 if ok else 400)
@@ -1246,31 +2556,62 @@ class Handler(BaseHTTPRequestHandler):
                 if not ok:
                     self._send_json({"ok": False, "error": msg}, 400)
                     return
+                folder = (body.get("folder") or get_videos_dir()).strip()
                 name = body["name"]
-                r = run_render_ps1(["-Redo", "-Only", name])
-                if r.returncode != 0:
-                    self._send_json({"ok": False, "error": (r.stderr or r.stdout)[-400:]}, 500)
+                src = find_video_path(name, folder)
+                out = os.path.join(video_output_dir(folder), f"{name}_span.mp4")
+                rc, err = render_custom_video(src, out, body.get("mode", "plain"), body.get("main_window", ""))
+                if rc != 0:
+                    self._send_json({"ok": False, "error": err or "Render failed"}, 500)
                     return
                 if body.get("mode") == "ai" and sv.ai_backdrop(name) is None:
-                    self._send_json({"ok": True, "message": f"Rendered {name}_span.mp4 using mirror fallback (no _filled.png yet — open AI Backdrops tab to generate or upload one)."})
+                    self._send_json({"ok": True, "message": f"Rendered {name}_span.mp4 using mirror fallback (no _filled.png yet — open AI Backdrops tab)."})
                     return
-                self._send_json({"ok": True, "message": f"Rendered {name}_span.mp4 to CustomSpan! Lively imports within ~15s."})
+                out_name = os.path.basename(video_output_dir(folder))
+                self._send_json({"ok": True, "out": out, "message": f"Rendered {name}_span.mp4 into {out_name}\\!"})
                 return
 
             if u.path == "/api/render-new":
-                r = run_render_ps1([])
-                if r.returncode != 0:
-                    self._send_json({"ok": False, "error": (r.stderr or r.stdout)[-400:]}, 500)
+                folder = (body.get("folder") or get_videos_dir()).strip()
+                items = list_originals(folder)
+                todo = [it for it in items if not it["rendered"]]
+                out_dir = video_output_dir(folder)
+                out_name = os.path.basename(out_dir) if out_dir else "Spanned"
+                if not todo:
+                    self._send_json({"ok": True, "message": f"All videos in this folder are already rendered in {out_name}\\."})
                     return
-                self._send_json({"ok": True, "message": "Rendered all new wallpapers from Originals to CustomSpan."})
+                fr = load_framing(folder)
+                done = 0
+                for it in todo:
+                    e = fr.get(it["name"])
+                    mode = (e or {}).get("fill", "plain")
+                    mwin = (e or {}).get("main_window", "")
+                    out = os.path.join(out_dir, f"{it['name']}_span.mp4")
+                    rc, err = render_custom_video(it["path"], out, mode, mwin)
+                    if rc != 0:
+                        self._send_json({"ok": False, "error": f"Failed on {it['name']}: {err}"}, 500)
+                        return
+                    done += 1
+                self._send_json({"ok": True, "message": f"Rendered {done} video(s) into {out_name}\\."})
                 return
 
             if u.path == "/api/render-all-redo":
-                r = run_render_ps1(["-Redo"])
-                if r.returncode != 0:
-                    self._send_json({"ok": False, "error": (r.stderr or r.stdout)[-400:]}, 500)
-                    return
-                self._send_json({"ok": True, "message": "Re-rendered entire library for the current monitor layout."})
+                folder = (body.get("folder") or get_videos_dir()).strip()
+                items = list_originals(folder)
+                fr = load_framing(folder)
+                out_dir = video_output_dir(folder)
+                done = 0
+                for it in items:
+                    e = fr.get(it["name"])
+                    mode = (e or {}).get("fill", "plain")
+                    mwin = (e or {}).get("main_window", "")
+                    out = os.path.join(out_dir, f"{it['name']}_span.mp4")
+                    rc, err = render_custom_video(it["path"], out, mode, mwin)
+                    if rc != 0:
+                        self._send_json({"ok": False, "error": f"Failed on {it['name']}: {err}"}, 500)
+                        return
+                    done += 1
+                self._send_json({"ok": True, "message": f"Re-rendered all {done} video(s) for the current monitor layout."})
                 return
 
             if u.path == "/api/archive":
@@ -1294,7 +2635,7 @@ class Handler(BaseHTTPRequestHandler):
                 if name in fr:
                     fr.pop(name, None)
                     save_framing(fr)
-                self._send_json({"ok": True, "message": f"Archived {name} (moved to Archive/ and removed CustomSpan render)."})
+                self._send_json({"ok": True, "message": f"Archived {name} (moved to archive/ and removed spanned render)."})
                 return
 
             if u.path == "/api/ai/settings":
@@ -1395,11 +2736,13 @@ class Handler(BaseHTTPRequestHandler):
                     save_framing(fr)
                 out, entry = aifill.generate_ai_backdrop(name, prompt=prompt, main_window=mwin)
                 if body.get("render"):
-                    r = run_render_ps1(["-Redo", "-Only", name])
-                    if r.returncode != 0:
-                        self._send_json({"ok": False, "error": f"Generated {os.path.basename(out)}, but render failed: {(r.stderr or r.stdout)[-300:]}"}, 500)
+                    src = find_video_path(name)
+                    out_v = os.path.join(video_output_dir(), f"{name}_span.mp4")
+                    rc, err = render_custom_video(src, out_v, "ai", mwin or "")
+                    if rc != 0:
+                        self._send_json({"ok": False, "error": f"Generated {os.path.basename(out)}, but render failed: {err}"}, 500)
                         return
-                    self._send_json({"ok": True, "message": f"Generated {os.path.basename(out)} ({entry['kit_w']}x{entry['kit_h']}) and rendered {name}_span.mp4 to CustomSpan!"})
+                    self._send_json({"ok": True, "message": f"Generated {os.path.basename(out)} ({entry['kit_w']}x{entry['kit_h']}) and rendered {name}_span.mp4!"})
                     return
                 self._send_json({"ok": True, "message": f"Generated {os.path.basename(out)} ({entry['kit_w']}x{entry['kit_h']})."})
                 return
@@ -1410,11 +2753,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not names:
                     self._send_json({"ok": False, "error": "No AI-filled wallpapers found in framing.json."}, 400)
                     return
-                r = run_render_ps1(["-Redo", "-Only", *names])
-                if r.returncode != 0:
-                    self._send_json({"ok": False, "error": (r.stderr or r.stdout)[-400:]}, 500)
-                    return
-                self._send_json({"ok": True, "message": f"Re-rendered {len(names)} AI wallpaper(s) to CustomSpan."})
+                for nm in names:
+                    src = find_video_path(nm)
+                    if src:
+                        out_v = os.path.join(video_output_dir(), f"{nm}_span.mp4")
+                        rc, err = render_custom_video(src, out_v, "ai", fr[nm].get("main_window", ""))
+                        if rc != 0:
+                            self._send_json({"ok": False, "error": f"Failed on {nm}: {err}"}, 500)
+                            return
+                self._send_json({"ok": True, "message": f"Re-rendered {len(names)} AI wallpaper(s)."})
                 return
 
             if u.path == "/api/layout/detect":
@@ -1443,10 +2790,372 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "message": f"Generated {os.path.basename(out)}. Set it as a spanned wallpaper to check bezel alignment."})
                 return
 
+            if u.path == "/api/photos/folder":
+                folder = (body.get("folder") or "").strip().strip('"')
+                if not folder or not os.path.isdir(folder):
+                    self._send_json({"ok": False, "error": f"Folder not found: {folder}"}, 400)
+                    return
+                sv.save_config({"static_photos_dir": folder}, local=True)
+                self._send_json({"ok": True, "folder": folder, "items": list_static_photos(folder)})
+                return
+
+            if u.path == "/api/photos/browse":
+                chosen = browse_folder_dialog((body.get("initial") or get_static_dir()).strip())
+                if not chosen:
+                    self._send_json({"ok": True, "cancelled": True})
+                    return
+                sv.save_config({"static_photos_dir": chosen}, local=True)
+                self._send_json({"ok": True, "cancelled": False, "folder": chosen, "items": list_static_photos(chosen)})
+                return
+
+            if u.path == "/api/photos/save":
+                folder = (body.get("folder") or get_static_dir()).strip()
+                name = body.get("name", "")
+                mode = body.get("mode", "plain")
+                mwin = body.get("main_window", "")
+                if not find_static_photo(folder, name):
+                    self._send_json({"ok": False, "error": "Image not found"}, 404)
+                    return
+                fr = load_static_framing(folder)
+                if mode == "plain":
+                    fr.pop(name, None)
+                else:
+                    fr[name] = {"main_window": mwin, "fill": mode}
+                save_static_framing(folder, fr)
+                self._send_json({"ok": True, "message": f"Saved static framing for {name} ({mode})."})
+                return
+
+            if u.path == "/api/photos/render":
+                folder = (body.get("folder") or get_static_dir()).strip()
+                name = body.get("name", "")
+                mode = body.get("mode", "plain")
+                mwin = body.get("main_window", "")
+                src = find_static_photo(folder, name)
+                if not src:
+                    self._send_json({"ok": False, "error": "Image not found"}, 404)
+                    return
+                fr = load_static_framing(folder)
+                if mode == "plain":
+                    fr.pop(name, None)
+                else:
+                    fr[name] = {"main_window": mwin, "fill": mode}
+                save_static_framing(folder, fr)
+                out = os.path.join(static_spanned_dir(folder), f"{name}_span.jpg")
+                rc, p, err = sv.render_image(
+                    src, out, fit="cover",
+                    fill=("black" if mode == "plain" else mode),
+                    main_window=(None if mode == "plain" else mwin),
+                )
+                if rc != 0:
+                    self._send_json({"ok": False, "error": err or "Render failed"}, 500)
+                    return
+                rstate = load_static_render_state(folder)
+                rstate[name] = _static_sig(src, fr.get(name))
+                save_static_render_state(folder, rstate)
+                out_name = os.path.basename(static_spanned_dir(folder))
+                self._send_json({"ok": True, "out": out, "message": f"Rendered {name}_span.jpg ({p['out'][0]}x{p['out'][1]}) into {out_name}\\!"})
+                return
+
+            if u.path == "/api/photos/render-new":
+                folder = (body.get("folder") or get_static_dir()).strip()
+                items = list_static_photos(folder)
+                out_dir = static_spanned_dir(folder)
+                out_name = os.path.basename(out_dir) if out_dir else "Spanned"
+                todo = [it for it in items if (not it["rendered"]) or it.get("stale")]
+                if not todo:
+                    self._send_json({"ok": True, "message": f"All photos in this folder are already up to date in {out_name}\\."})
+                    return
+                fr = load_static_framing(folder)
+                rstate = load_static_render_state(folder)
+                done = 0
+                for it in todo:
+                    e = fr.get(it["name"])
+                    mode = (e or {}).get("fill", "plain")
+                    mwin = (e or {}).get("main_window")
+                    out = os.path.join(out_dir, f"{it['name']}_span.jpg")
+                    rc, _p, err = sv.render_image(
+                        it["path"], out, fit="cover",
+                        fill=("black" if mode == "plain" else mode),
+                        main_window=(None if mode == "plain" else mwin),
+                    )
+                    if rc != 0:
+                        self._send_json({"ok": False, "error": f"Failed on {it['name']}: {err}"}, 500)
+                        return
+                    rstate[it["name"]] = _static_sig(it["path"], e)
+                    done += 1
+                save_static_render_state(folder, rstate)
+                self._send_json({"ok": True, "message": f"Rendered {done} new/edited photo(s) into {out_name}\\."})
+                return
+
+            if u.path == "/api/photos/apply":
+                folder = (body.get("folder") or get_static_dir()).strip()
+                name = body.get("name", "")
+                mode = body.get("mode", "plain")
+                mwin = body.get("main_window", "")
+                src = find_static_photo(folder, name)
+                if not src:
+                    self._send_json({"ok": False, "error": "Image not found"}, 404)
+                    return
+                fr = load_static_framing(folder)
+                if mode == "plain":
+                    fr.pop(name, None)
+                else:
+                    fr[name] = {"main_window": mwin, "fill": mode}
+                save_static_framing(folder, fr)
+                out = os.path.join(static_spanned_dir(folder), f"{name}_span.jpg")
+                rc, p, err = sv.render_image(
+                    src, out, fit="cover",
+                    fill=("black" if mode == "plain" else mode),
+                    main_window=(None if mode == "plain" else mwin),
+                )
+                if rc != 0:
+                    self._send_json({"ok": False, "error": err or "Render failed"}, 500)
+                    return
+                rstate = load_static_render_state(folder)
+                rstate[name] = _static_sig(src, fr.get(name))
+                save_static_render_state(folder, rstate)
+                ve.cmd_stop()
+                ve.save_state({"mode": "photo_single"})
+                ok_ap, msg_ap = apply_windows_span_wallpaper(out)
+                if not ok_ap:
+                    self._send_json({"ok": False, "error": f"Rendered, but setting wallpaper failed: {msg_ap}"}, 500)
+                    return
+                if body.get("clean_others"):
+                    clean_unused_static_renders(folder)
+                self._send_json({"ok": True, "message": f"Rendered {name}_span.jpg ({p['out'][0]}x{p['out'][1]}) and set live as your single Windows Span wallpaper!"})
+                return
+
+            if u.path == "/api/photos/reset-default":
+                folder = sv.load_config()["photos_originals_dir"]
+                sv.save_config({"static_photos_dir": folder}, local=True)
+                self._send_json({"ok": True, "folder": folder, "items": list_static_photos(folder)})
+                return
+
+            if u.path == "/api/photos/clean":
+                folder = (body.get("folder") or get_static_dir()).strip()
+                if not folder or not os.path.isdir(folder):
+                    self._send_json({"ok": False, "error": "Photos folder not found"}, 404)
+                    return
+                removed, kept = clean_unused_static_renders(folder)
+                kept_note = f" Kept active: {kept}." if kept else ""
+                self._send_json({
+                    "ok": True, "removed": removed, "kept": kept,
+                    "message": f"Removed {removed} unused render(s) from Spanned\\ (saved framings preserved).{kept_note}"
+                })
+                return
+
+            if u.path == "/api/photos/apply-slideshow":
+                folder = (body.get("folder") or get_static_dir()).strip()
+                if not folder or not os.path.isdir(folder):
+                    self._send_json({"ok": False, "error": "Photos folder not found"}, 404)
+                    return
+                items = list_static_photos(folder)
+                out_dir = static_spanned_dir(folder)
+                out_name = os.path.basename(out_dir) if out_dir else "Spanned"
+                todo = [it for it in items if (not it["rendered"]) or it.get("stale")]
+                fr = load_static_framing(folder)
+                rstate = load_static_render_state(folder)
+                done = 0
+                for it in todo:
+                    e = fr.get(it["name"])
+                    mode = (e or {}).get("fill", "plain")
+                    mwin = (e or {}).get("main_window")
+                    out = os.path.join(out_dir, f"{it['name']}_span.jpg")
+                    rc, _p, err = sv.render_image(
+                        it["path"], out, fit="cover",
+                        fill=("black" if mode == "plain" else mode),
+                        main_window=(None if mode == "plain" else mwin),
+                    )
+                    if rc != 0:
+                        self._send_json({"ok": False, "error": f"Failed on {it['name']}: {err}"}, 500)
+                        return
+                    rstate[it["name"]] = _static_sig(it["path"], e)
+                    done += 1
+                if done:
+                    save_static_render_state(folder, rstate)
+                has_imgs = False
+                if out_dir and os.path.isdir(out_dir):
+                    for fn in os.listdir(out_dir):
+                        ext = os.path.splitext(fn)[1].lower()
+                        if ext in IMAGE_EXTS and os.path.splitext(fn)[0].endswith("_span"):
+                            has_imgs = True
+                            break
+                if not has_imgs:
+                    self._send_json({"ok": False, "error": f"No rendered *_span images found in {out_name}\\."}, 400)
+                    return
+                ve.cmd_stop()
+                st_cur = ve.load_state()
+                tick_ms = max(1, int(st_cur.get("photo_interval_min", 1))) * 60000
+                shuf = bool(st_cur.get("photo_shuffle", True))
+                pos = int(st_cur.get("photo_fit", 5))
+                ve.save_state({"mode": "photo_slideshow", "photo_folder": out_dir})
+                ok_ss, msg_ss = apply_windows_span_slideshow(out_dir, tick_ms=tick_ms, shuffle=shuf, position=pos)
+                if not ok_ss:
+                    self._send_json({"ok": False, "error": f"Setting Windows slideshow failed: {msg_ss}"}, 500)
+                    return
+                prefix = f"Rendered {done} photo(s) and set " if done else "Set "
+                self._send_json({"ok": True, "rendered": done, "message": f"{prefix}{out_name}\\ as your live Windows Span slideshow!"})
+                return
+
+            if u.path == "/api/playback/photo-slideshow":
+                folder = (body.get("folder") or get_static_dir()).strip()
+                out_dir = static_spanned_dir(folder) if (folder and os.path.isdir(folder)) else sv.load_config()["photos_spanned_dir"]
+                fit = int(body.get("fit") or 5)
+                iv_min = max(1, int(body.get("interval_min") or 1))
+                shuf = bool(body.get("shuffle", True))
+                ve.cmd_stop()
+                ve.save_state({"mode": "photo_slideshow", "photo_folder": out_dir, "photo_fit": fit, "photo_interval_min": iv_min, "photo_shuffle": shuf})
+                ok_ss, msg_ss = apply_windows_span_slideshow(out_dir, tick_ms=iv_min * 60000, shuffle=shuf, position=fit)
+                if not ok_ss:
+                    self._send_json({"ok": False, "error": msg_ss}, 500)
+                    return
+                self._send_json({"ok": True, "message": f"Active: Photo slideshow every {iv_min} min (shuffle={'on' if shuf else 'off'})."})
+                return
+
+            if u.path == "/api/playback/video-start":
+                mode = "video_single" if body.get("mode") == "video_single" else "video_rotation"
+                vfolder = (body.get("folder") or get_videos_dir()).strip()
+                out_dir = video_output_dir(vfolder)
+                vname = (body.get("video") or "").strip()
+                if body.get("save_mode") and vname:
+                    self._apply_save({"folder": vfolder, "name": vname, "mode": body.get("save_mode"), "main_window": body.get("main_window", "")})
+                if vname:
+                    span_mp4 = os.path.join(out_dir, f"{vname}_span.mp4")
+                    if not os.path.isfile(span_mp4):
+                        src_v = find_video_path(vname, vfolder)
+                        if src_v:
+                            fr = load_framing(vfolder)
+                            e = fr.get(vname) or {}
+                            rc, err = render_custom_video(src_v, span_mp4, e.get("fill", "plain"), e.get("main_window", ""))
+                            if rc != 0:
+                                self._send_json({"ok": False, "error": f"Render failed: {err}"}, 500)
+                                return
+                ve.save_state({
+                    "mode": mode,
+                    "video_folder": out_dir,
+                    "video_active": (f"{vname}_span.mp4" if vname else ve.load_state().get("video_active", "")),
+                    "video_interval_min": max(1, int(body.get("video_interval_min") or 30)),
+                    "video_shuffle": bool(body.get("video_shuffle", True)),
+                    "pause_on_fullscreen": bool(body.get("pause_on_fullscreen", True)),
+                    "free_vram_on_game": bool(body.get("free_vram_on_game", True)),
+                    "video_paused": False,
+                })
+                res = ve.cmd_start(f"{vname}_span.mp4" if vname else "")
+                label = "single looping video" if mode == "video_single" else "video rotation"
+                self._send_json({"ok": bool(res.get("ok")), "message": f"Started {label} via lightweight mpv engine!"})
+                return
+
+            if u.path == "/api/playback/video-control":
+                act = (body.get("action") or "").strip()
+                if act == "stop":
+                    ve.cmd_stop()
+                    st_cur = ve.load_state()
+                    if st_cur.get("mode", "").startswith("video"):
+                        ve.save_state({"mode": "photo_slideshow"})
+                    self._send_json({"ok": True, "message": "Stopped video engine and restored static desktop wallpaper."})
+                    return
+                if act == "next":
+                    ve.write_cmd("next") if ve.is_pid_alive(ve._read_pid()) else ve.cmd_start()
+                    self._send_json({"ok": True, "message": "Switched to next video."})
+                    return
+                if act == "toggle-pause":
+                    if ve.is_pid_alive(ve._read_pid()):
+                        ve.write_cmd("toggle-pause")
+                    else:
+                        ve.save_state({"video_paused": not bool(ve.load_state().get("video_paused"))})
+                    self._send_json({"ok": True, "message": "Toggled video pause/resume."})
+                    return
+                self._send_json({"ok": False, "error": f"Unknown action: {act}"}, 400)
+                return
+
+            if u.path == "/api/playback/screensaver":
+                st = ve.save_state({
+                    "screensaver_enabled": bool(body.get("screensaver_enabled")),
+                    "screensaver_timeout_min": max(1, int(body.get("screensaver_timeout_min") or 10)),
+                })
+                if body.get("test"):
+                    if st.get("mode") in ("video_single", "video_rotation"):
+                        pyw = shutil.which("pythonw") or sys.executable
+                        subprocess.Popen([pyw, os.path.join(HERE, "video_engine.py"), "screensaver"], creationflags=0x08000008)
+                    else:
+                        os.makedirs(RGB_DIR, exist_ok=True)
+                        with open(os.path.join(RGB_DIR, "ss-trigger.txt"), "w", encoding="utf-8") as f:
+                            f.write("1")
+                    self._send_json({"ok": True, "message": "Triggered synced screensaver!"})
+                    return
+                self._send_json({"ok": True, "message": f"Saved screensaver settings ({'On, ' + str(st['screensaver_timeout_min']) + ' min' if st['screensaver_enabled'] else 'Off'})."})
+                return
+
+            if u.path == "/api/rgb/config":
+                cfg = save_rgb_config(body)
+                self._send_json({"ok": True, "config": cfg, "message": f"Saved RGB config (pastel {int(cfg['pastel_strength']*100)}%, fallback #{cfg['fallback_hex']})."})
+                return
+
+            if u.path == "/api/rgb/preview":
+                view = (body.get("view") or "photos").strip()
+                fdir = (body.get("folder") or "").strip()
+                name = (body.get("name") or "").strip()
+                cand = (body.get("path") or "").strip()
+                if view == "photos":
+                    cand = find_rendered_static_photo(fdir, name) or find_static_photo(fdir, name) or cand
+                else:
+                    out_v = os.path.join(video_output_dir(fdir), f"{name}_span.mp4")
+                    cand = out_v if os.path.isfile(out_v) else (find_video_path(name, fdir) or cand)
+                res = preview_rgb_for_file(cand)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            if u.path == "/api/rgb/override":
+                name = os.path.basename((body.get("name") or "").strip())
+                if not name:
+                    self._send_json({"ok": False, "error": "Missing wallpaper name"}, 400)
+                    return
+                pals = load_rgb_palettes()
+                existing = find_rgb_override(name)
+                if body.get("clear"):
+                    if existing and existing[0] in pals:
+                        pals.pop(existing[0], None)
+                        save_rgb_palettes(pals)
+                    self._send_json({"ok": True, "message": f"Cleared custom RGB override for {name}."})
+                    return
+                cols = [str(c).strip().lstrip("#").lower() for c in (body.get("colours") or []) if str(c).strip()]
+                if not cols:
+                    self._send_json({"ok": False, "error": "No colours supplied"}, 400)
+                    return
+                shares = [0.55, 0.25, 0.20]
+                key = existing[0] if existing else name
+                pals[key] = {"strength": 5, "palette": [{"hex": c, "share": shares[i] if i < len(shares) else 0.1} for i, c in enumerate(cols[:3])]}
+                save_rgb_palettes(pals)
+                self._send_json({"ok": True, "message": f"Saved custom RGB override for {key}."})
+                return
+
+            if u.path == "/api/rgb/sync-now":
+                ok_s, msg_s = trigger_rgb_hardware_sync((body.get("path") or "").strip())
+                self._send_json({"ok": ok_s, "message": msg_s}, 200 if ok_s else 500)
+                return
+
             if u.path == "/api/open-folder":
                 which = (body.get("which") or "").strip().lower()
+                if which == "win_bg":
+                    subprocess.Popen(["cmd.exe", "/c", "start", "", "ms-settings:personalization-background"])
+                    self._send_json({"ok": True, "message": "Opened Windows Background settings."})
+                    return
                 _lib, orig_dir, span_dir, arch_dir = get_dirs()
-                mapping = {"originals": orig_dir, "custom_span": span_dir, "archive": arch_dir}
+                view = (body.get("view") or "photos").strip().lower()
+                raw_dir = (body.get("folder") or "").strip()
+                sdir = raw_dir if view == "photos" else get_static_dir()
+                vdir = (raw_dir if view == "videos" and raw_dir else get_videos_dir())
+                if not sdir:
+                    sdir = get_static_dir()
+                mapping = {
+                    "originals": orig_dir,
+                    "custom_span": span_dir,
+                    "archive": arch_dir,
+                    "static_source": sdir,
+                    "static_spanned": static_spanned_dir(sdir),
+                    "active_source": sdir if view == "photos" else vdir,
+                    "active_out": static_spanned_dir(sdir) if view == "photos" else video_output_dir(vdir),
+                }
                 target = mapping.get(which)
                 if not target:
                     self._send_json({"ok": False, "error": "Unknown folder target"}, 400)
@@ -1483,8 +3192,14 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     srv.daemon_threads = True
     port = srv.server_address[1]
-    url = f"http://127.0.0.1:{port}/"
-    print(f"SpanVideo Studio running at {url}  (Ctrl+C or click Close in app to exit)", flush=True)
+    if "--videos" in sys.argv:
+        view = "videos"
+    elif "--photos" in sys.argv:
+        view = "photos"
+    else:
+        view = "videos" if sv.load_config().get("last_view") == "videos" else "photos"
+    url = f"http://127.0.0.1:{port}/?view={view}"
+    print(f"SpanWallpaper Studio running at {url}  (Ctrl+C or click Close in app to exit)", flush=True)
     if "--no-browser" not in sys.argv:
         threading.Timer(0.3, lambda: open_app_window(url)).start()
     try:

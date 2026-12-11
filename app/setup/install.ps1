@@ -1,28 +1,29 @@
 <#
 .SYNOPSIS
-Installs SpanVideo (and optional Lively automation / RGB sync extras) on Windows.
+Installs SpanWallpaper Studio (and optional Desktop Automation / RGB Sync extras) on Windows.
 
 .DESCRIPTION
-Default installs only the hardware-agnostic SpanVideo engine + SpanVideo Studio desktop app.
-Use -CreateDesktopShortcut, -WithLivelyAutomation, -WithRgbSync, or -All to enable optional extras.
+Default installs the physical-span photo & video engine, built-in mpv video wallpaper player,
+and SpanWallpaper Studio desktop app.
+Use -CreateDesktopShortcut, -WithDesktopAutomation, -WithRgbSync, or -All to enable optional extras.
 #>
 param(
     [string]$InstallDir = (Join-Path $env:USERPROFILE "WallpaperSuite"),
     [string]$LibraryDir = "",
     [switch]$CreateDesktopShortcut,
-    [switch]$WithLivelyAutomation,
+    [switch]$WithDesktopAutomation,
     [switch]$WithRgbSync,
     [switch]$All,
     [switch]$SkipWinget
 )
 
 $ErrorActionPreference = 'Stop'
-if ($All) { $WithLivelyAutomation = $true; $WithRgbSync = $true }
+if ($All) { $WithDesktopAutomation = $true; $WithRgbSync = $true }
 $AppRoot = Split-Path $PSScriptRoot -Parent
 
-Write-Host "=== SpanVideo Installer ===" -ForegroundColor Cyan
+Write-Host "=== SpanWallpaper Studio Installer ===" -ForegroundColor Cyan
 
-# 1. Check / install Python 3 and FFmpeg
+# 1. Check / install Python 3, FFmpeg, and portable mpv
 if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
     if ($SkipWinget) { throw "Python 3 not found on PATH." }
     Write-Host "Installing Python 3 via winget..."
@@ -35,53 +36,58 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
         winget install --id Gyan.FFmpeg -e --source winget --accept-package-agreements --accept-source-agreements
     }
 }
-
-# 2. Resolve Lively Wallpapers library directory
-if (-not $LibraryDir) {
-    $candidates = @(
-        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) "Lively Wallpapers"),
-        (Join-Path $env:USERPROFILE "Documents\Lively Wallpapers"),
-        (Join-Path $env:USERPROFILE "OneDrive\Documents\Lively Wallpapers"),
-        (Join-Path $env:USERPROFILE "OneDrive\OneDrive Documents\Lively Wallpapers")
-    )
-    $LibraryDir = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $LibraryDir) {
-        $LibraryDir = Join-Path ([Environment]::GetFolderPath('MyDocuments')) "Lively Wallpapers"
-    }
+$hasMpv = (Get-Command mpv.exe -ErrorAction SilentlyContinue) -or (
+    Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\mpv-player*" -Filter "mpv.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+)
+if (-not $hasMpv -and -not $SkipWinget) {
+    Write-Host "Installing portable mpv via winget..."
+    winget install --id mpv-player.mpv-CI.MSVC -e --source winget --accept-package-agreements --accept-source-agreements
 }
 
-$OrigDir = Join-Path $LibraryDir "Originals"
-$SpanDir = Join-Path $LibraryDir "CustomSpan"
-$ArchDir = Join-Path $LibraryDir "Archive"
-$EdDir   = Join-Path $LibraryDir "SpanVideo Editor"
-New-Item -ItemType Directory -Force $InstallDir, "$InstallDir\spanvideo\launchers", "$InstallDir\bin", $OrigDir, $SpanDir, $ArchDir, $EdDir | Out-Null
+# 2. Resolve wallpapers library directory (defaults to <InstallDir>\wallpapers)
+if (-not $LibraryDir) {
+    $LibraryDir = Join-Path $InstallDir "wallpapers"
+}
 
-# 3. Copy SpanVideo core
-foreach ($f in @("spanvideo.py", "framing_picker.py", "aifill.py", "render_all.ps1", "ai_apply.ps1")) {
+$PhotosOrig = Join-Path $LibraryDir "photos\originals"
+$PhotosSpan = Join-Path $LibraryDir "photos\spanned"
+$VideosOrig = Join-Path $LibraryDir "videos\originals"
+$VideosSpan = Join-Path $LibraryDir "videos\spanned"
+$AiFillDir  = Join-Path $LibraryDir "videos\ai-fill"
+New-Item -ItemType Directory -Force $InstallDir, "$InstallDir\spanvideo", "$InstallDir\scripts", $PhotosOrig, $PhotosSpan, $VideosOrig, $VideosSpan, $AiFillDir | Out-Null
+
+# 3. Copy core engine + Studio + built-in mpv player
+foreach ($f in @("spanvideo.py", "framing_picker.py", "video_engine.py", "aifill.py")) {
     Copy-Item (Join-Path $AppRoot "engine\$f") "$InstallDir\spanvideo\$f" -Force
 }
 
 $cfgPath = "$InstallDir\spanvideo\config.json"
 if (-not (Test-Path -LiteralPath $cfgPath)) {
     @{
-        library_dir     = $LibraryDir
-        originals_dir   = $OrigDir
-        custom_span_dir = $SpanDir
-        archive_dir     = $ArchDir
-        lively_cli      = "$InstallDir\bin\Livelycu.exe"
-        ai_provider     = "none"
-        ai_model        = ""
+        library_dir          = $LibraryDir
+        photos_originals_dir = $PhotosOrig
+        photos_spanned_dir   = $PhotosSpan
+        videos_originals_dir = $VideosOrig
+        videos_spanned_dir   = $VideosSpan
+        ai_fill_dir          = $AiFillDir
+        ai_provider          = "none"
+        ai_model             = ""
     } | ConvertTo-Json -Depth 3 | Set-Content -Path $cfgPath -Encoding UTF8
 }
 
-# Stamp Editor launchers pointing to $InstallDir\spanvideo
-$engineDir = "$InstallDir\spanvideo"
-Get-ChildItem (Join-Path $AppRoot "launchers") -File | ForEach-Object {
-    $content = Get-Content $_.FullName -Raw
-    $stamped = $content.Replace("%~dp0..\engine", $engineDir)
-    Set-Content (Join-Path "$InstallDir\spanvideo\launchers" $_.Name) $stamped -Encoding ASCII
-    Set-Content (Join-Path $EdDir $_.Name) $stamped -Encoding ASCII
-}
+$studioCmd = @"
+@echo off
+rem Opens SpanWallpaper Studio (Photos, Videos, Desktop & Screensaver, RGB Lighting, Monitors & Calibration).
+set "SCRIPT=%~dp0spanvideo\framing_picker.py"
+where pythonw >nul 2>&1
+if not errorlevel 1 (
+    start "" pythonw "%SCRIPT%"
+    exit /b 0
+)
+python "%SCRIPT%"
+if errorlevel 1 pause
+"@
+Set-Content -Path (Join-Path $InstallDir "SpanWallpaper Studio.cmd") -Value $studioCmd -Encoding ASCII
 
 if ($CreateDesktopShortcut) {
     $pyExe = (Get-Command pythonw -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
@@ -89,20 +95,19 @@ if ($CreateDesktopShortcut) {
     if ($pyExe) {
         $desk = [Environment]::GetFolderPath('Desktop')
         $wsh = New-Object -ComObject WScript.Shell
-        $sc = $wsh.CreateShortcut((Join-Path $desk "SpanVideo Studio.lnk"))
+        $sc = $wsh.CreateShortcut((Join-Path $desk "SpanWallpaper Studio.lnk"))
         $sc.TargetPath = $pyExe
         $sc.Arguments = "`"$InstallDir\spanvideo\framing_picker.py`""
         $sc.WorkingDirectory = "$InstallDir\spanvideo"
-        $sc.Description = "SpanVideo Studio - Multi-Monitor Video Wallpaper Tool"
+        $sc.Description = "SpanWallpaper Studio - Multi-Monitor Photo & Video Wallpaper Suite"
         $sc.Save()
-        Write-Host "Created Desktop shortcut: SpanVideo Studio.lnk"
+        Write-Host "Created Desktop shortcut: SpanWallpaper Studio.lnk"
     }
 }
 
-# 4. Optional Lively automation (AutoHotkey v2)
-if ($WithLivelyAutomation) {
-    New-Item -ItemType Directory -Force "$InstallDir\scripts" | Out-Null
-    Copy-Item (Join-Path $AppRoot "extras\lively-automation\screensaver.ahk") "$InstallDir\scripts\screensaver.ahk" -Force
+# 4. Optional Desktop Automation (AutoHotkey v2: hotkeys, synced screensaver, video auto-start, RGB watcher)
+if ($WithDesktopAutomation) {
+    Copy-Item (Join-Path $AppRoot "extras\desktop-automation\screensaver.ahk") "$InstallDir\scripts\screensaver.ahk" -Force
     $ahkExe = Get-Command AutoHotkey64_UIA.exe, AutoHotkey64.exe, AutoHotkey.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
     if (-not $ahkExe -and (Test-Path "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64_UIA.exe")) {
         $ahkExe = "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64_UIA.exe"
@@ -127,7 +132,7 @@ if ($WithLivelyAutomation) {
 # 5. Optional Wallpaper-synced RGB
 if ($WithRgbSync) {
     New-Item -ItemType Directory -Force "$InstallDir\rgb\OpenRGB\config" | Out-Null
-    foreach ($f in @("rgb-sync.ps1", "kick75-rgb.ps1", "RgbHid.cs")) {
+    foreach ($f in @("rgb-sync.ps1", "RgbHid.cs")) {
         Copy-Item (Join-Path $AppRoot "extras\rgb-sync\$f") "$InstallDir\rgb\$f" -Force
     }
     if (-not (Test-Path "$InstallDir\rgb\OpenRGB\config\OpenRGB.json")) {
@@ -140,10 +145,8 @@ if ($WithRgbSync) {
 }
 
 Write-Host ""
-Write-Host "Done! Installed SpanVideo to: $InstallDir" -ForegroundColor Green
+Write-Host "Done! Installed SpanWallpaper Studio to: $InstallDir" -ForegroundColor Green
 Write-Host "Next steps:"
-Write-Host "  1. Open SpanVideo Studio via Desktop shortcut or '$EdDir\5 - Visual framing picker.cmd' to calibrate your monitors."
-Write-Host "  2. Drop videos in '$OrigDir' and set Lively Wallpaper Placement -> Span (using '$SpanDir')."
-if (-not (Test-Path "$InstallDir\bin\Livelycu.exe") -and $WithLivelyAutomation) {
-    Write-Warning "Place Livelycu.exe in '$InstallDir\bin\Livelycu.exe' for Lively CLI automation."
-}
+Write-Host "  1. Open '$InstallDir\SpanWallpaper Studio.cmd' (or your Desktop shortcut) to calibrate monitors and frame photos/videos."
+Write-Host "  2. Drop photos into '$PhotosOrig' and videos into '$VideosOrig'."
+Write-Host "  3. Use the Desktop & Screensaver tab to set slideshows, start video wallpapers, or test synced screensavers."

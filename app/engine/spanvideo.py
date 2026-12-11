@@ -18,7 +18,7 @@ Commands (run "python spanvideo.py <command> -h" for options):
 
 No dependencies except Python 3 and ffmpeg/ffprobe (bin\\ next to this file, or on PATH).
 """
-import argparse, json, math, os, shutil, subprocess, sys
+import argparse, json, math, os, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LAYOUT = os.path.join(HERE, "layout.json")
@@ -27,29 +27,11 @@ LOCAL_CONFIG_PATH = os.path.join(HERE, "config.local.json")
 MM = 25.4
 
 
-def _detect_lively_library():
-    home = os.path.expanduser("~")
-    candidates = [
-        os.path.join(home, "Documents", "Lively Wallpapers"),
-        os.path.join(home, "OneDrive", "Documents", "Lively Wallpapers"),
-        os.path.join(home, "OneDrive", "OneDrive Documents", "Lively Wallpapers"),
-    ]
-    for p in candidates:
-        if os.path.isdir(p):
-            return p
-    return candidates[0]
-
-
-def _detect_lively_cli():
-    candidates = [
-        os.path.join(HERE, "bin", "Livelycu.exe"),
-        os.path.join(os.path.dirname(HERE), "bin", "Livelycu.exe"),
-        shutil.which("Livelycu") or "",
-    ]
-    for p in candidates:
-        if p and os.path.isfile(p):
-            return p
-    return os.path.join(os.path.dirname(HERE), "bin", "Livelycu.exe")
+def _detect_default_library():
+    suite_wp = os.path.join(os.path.dirname(HERE), "wallpapers")
+    if os.path.isdir(suite_wp):
+        return suite_wp
+    return os.path.join(os.path.expanduser("~"), "WallpaperSuite", "wallpapers")
 
 
 def load_config():
@@ -63,16 +45,22 @@ def load_config():
                     cfg.update(data)
             except (OSError, ValueError):
                 pass
-    lib = cfg.get("library_dir") or _detect_lively_library()
+    lib = cfg.get("library_dir") or _detect_default_library()
     cfg["library_dir"] = lib
-    cfg.setdefault("originals_dir", os.path.join(lib, "Originals"))
-    cfg.setdefault("custom_span_dir", os.path.join(lib, "CustomSpan"))
-    cfg.setdefault("archive_dir", os.path.join(lib, "Archive"))
-    if not cfg.get("lively_cli"):
-        cfg["lively_cli"] = _detect_lively_cli()
+    cfg.setdefault("photos_originals_dir", os.path.join(lib, "photos", "originals"))
+    cfg.setdefault("photos_spanned_dir", os.path.join(lib, "photos", "spanned"))
+    cfg.setdefault("videos_originals_dir", os.path.join(lib, "videos", "originals"))
+    cfg.setdefault("videos_spanned_dir", os.path.join(lib, "videos", "spanned"))
+    cfg.setdefault("ai_fill_dir", os.path.join(lib, "videos", "ai-fill"))
+    cfg.setdefault("originals_dir", cfg["videos_originals_dir"])
+    cfg.setdefault("custom_span_dir", cfg["videos_spanned_dir"])
+    cfg.setdefault("archive_dir", os.path.join(lib, "archive"))
     cfg.setdefault("ai_provider", "none")
     cfg.setdefault("ai_model", "")
     cfg.setdefault("ai_api_key", "")
+    cfg.setdefault("static_photos_dir", cfg["photos_originals_dir"])
+    cfg.setdefault("videos_dir", cfg["videos_originals_dir"])
+    cfg.setdefault("last_view", "photos")
     return cfg
 
 
@@ -368,40 +356,77 @@ def src_graph(p, fill, inp="0:v", out="src"):
         return f"[{inp}]null[{out}]"
     up = lambda v: int(math.ceil(v / 2.0)) * 2
     PW, PH = up(vw + padL + padR), up(vh + padT + padB)
+    if fill == "mirror" and (padL > vw or padR > vw or padT > vh or padB > vh):
+        fill = "black"
     if fill == "mirror" and padL <= vw and padR <= vw and padT <= vh and padB <= vh:
-        # Sharp, flicker-free extension: the picture is reflected at its edges (good for ground, water, sky, smoke)
-        g, cur, n = [], inp, 0
+        # Seamless inset + overlap + smoothstep feathering so mirrored regions blend naturally without a crease
+        ev2 = lambda v: max(0, (int(v) // 2) * 2)
+        insetX = ev2(min(64, max(8, vw * 0.01)))
+        insetX = ev2(min(insetX, max(0, vw - max(padL, padR))))
+        fx = ev2(max(48, vw * 0.05))
+        ovL = ev2(min(fx, vw // 3, max(0, vw - padL - insetX))) if padL else 0
+        ovR = ev2(min(fx, vw // 3, max(0, vw - padR - insetX))) if padR else 0
+
+        insetY = ev2(min(64, max(8, vh * 0.01)))
+        insetY = ev2(min(insetY, max(0, vh - max(padT, padB))))
+        fy = ev2(max(48, vh * 0.05))
+        ovT = ev2(min(fy, vh // 3, max(0, vh - padT - insetY))) if padT else 0
+        ovB = ev2(min(fy, vh // 3, max(0, vh - padB - insetY))) if padB else 0
+
+        g, n = [], 0
         def lab():
             nonlocal n
             n += 1
             return f"{out}m{n}"
+
+        orig, cur = lab(), lab()
+        g.append(f"[{inp}]split=2[{orig}][{cur}]")
         if padL or padR:
             parts = []
+            midW = vw - ovL - ovR
             src = lab(); g.append(f"[{cur}]split=3[{src}a][{src}b][{src}c]")
             if padL:
-                l = lab(); g.append(f"[{src}a]crop={padL}:ih:0:0,hflip[{l}]"); parts.append(l)
+                l = lab(); g.append(f"[{src}a]crop={padL + ovL}:ih:{insetX}:0,hflip[{l}]"); parts.append(l)
             else:
                 g.append(f"[{src}a]nullsink")
-            parts.append(f"{src}b")
+            c_h = lab(); g.append(f"[{src}b]crop={midW}:ih:{ovL}:0[{c_h}]"); parts.append(c_h)
             if padR:
-                r = lab(); g.append(f"[{src}c]crop={padR}:ih:iw-{padR}:0,hflip[{r}]"); parts.append(r)
+                r = lab(); g.append(f"[{src}c]crop={padR + ovR}:ih:{vw - insetX - (padR + ovR)}:0,hflip[{r}]"); parts.append(r)
             else:
                 g.append(f"[{src}c]nullsink")
             cur = lab(); g.append("".join(f"[{p_}]" for p_ in parts) + f"hstack=inputs={len(parts)}[{cur}]")
         if padT or padB:
             parts = []
+            midH = vh - ovT - ovB
             src = lab(); g.append(f"[{cur}]split=3[{src}a][{src}b][{src}c]")
             if padT:
-                t = lab(); g.append(f"[{src}a]crop=iw:{padT}:0:0,vflip[{t}]"); parts.append(t)
+                t = lab(); g.append(f"[{src}a]crop=iw:{padT + ovT}:0:{insetY},vflip[{t}]"); parts.append(t)
             else:
                 g.append(f"[{src}a]nullsink")
-            parts.append(f"{src}b")
+            c_v = lab(); g.append(f"[{src}b]crop=iw:{midH}:0:{ovT}[{c_v}]"); parts.append(c_v)
             if padB:
-                b = lab(); g.append(f"[{src}c]crop=iw:{padB}:0:ih-{padB},vflip[{b}]"); parts.append(b)
+                b = lab(); g.append(f"[{src}c]crop=iw:{padB + ovB}:0:{vh - insetY - (padB + ovB)},vflip[{b}]"); parts.append(b)
             else:
                 g.append(f"[{src}c]nullsink")
             cur = lab(); g.append("".join(f"[{p_}]" for p_ in parts) + f"vstack=inputs={len(parts)}[{cur}]")
-        g.append(f"[{cur}]pad={PW}:{PH}:0:0:black[{out}]")
+        bg = lab(); g.append(f"[{cur}]pad={PW}:{PH}:0:0:black[{bg}]")
+
+        if ovL or ovR or ovT or ovB:
+            mw, mh = max(2, vw // 8), max(2, vh // 8)
+            big = "1e9"
+            dl = f"(X/{max(1.0, ovL / 8.0):.2f})" if ovL else big
+            dr = f"(({mw}-X)/{max(1.0, ovR / 8.0):.2f})" if ovR else big
+            dt = f"(Y/{max(1.0, ovT / 8.0):.2f})" if ovT else big
+            db = f"(({mh}-Y)/{max(1.0, ovB / 8.0):.2f})" if ovB else big
+            expr = f"st(0,clip(min(min({dl},{dr}),min({dt},{db})),0,1));255*ld(0)*ld(0)*(3-2*ld(0))"
+            mk, mv, mva = lab(), lab(), lab()
+            g.append(
+                f"color=c=black:s={mw}x{mh}:d=1,format=gray,geq=lum='{expr}',"
+                f"scale={vw}:{vh}:flags=bicubic,loop=loop=-1:size=1[{mk}]"
+            )
+            g.append(f"[{orig}]format=rgba[{mv}];[{mv}][{mk}]alphamerge[{mva}];[{bg}][{mva}]overlay={padL}:{padT}:shortest=1[{out}]")
+        else:
+            g.append(f"[{orig}]nullsink;[{bg}]null[{out}]")
         return ";".join(g)
     if fill.startswith("image:"):
         # AI-made still backdrop (see aifill.py) behind the video; the video's edges are feathered into it
@@ -512,7 +537,8 @@ def run(cmd):
 
 
 # ---------------------------------------------------------------- commands
-FRAMING = os.path.join(HERE, "framing.json")
+_CFG0 = load_config()
+FRAMING = os.path.join(_CFG0["videos_spanned_dir"], "framing.json") if os.path.isdir(_CFG0["videos_spanned_dir"]) else os.path.join(HERE, "framing.json")
 
 
 def apply_framing(a, video):
@@ -536,7 +562,7 @@ def apply_framing(a, video):
     print("Using saved framing:", e, "->", a.fill.split("|")[0] + ("" if "|" not in a.fill else " " + os.path.basename(a.fill.split("|")[1])))
 
 
-AIDIR = os.path.join(HERE, "AI-fill")
+AIDIR = load_config().get("ai_fill_dir") or os.path.join(HERE, "AI-fill")
 
 
 def ai_backdrop(name):
@@ -671,6 +697,70 @@ def cmd_pattern(a):
     sys.exit(rc)
 
 
+def render_image(src_path, out_path, layout_path=DEFAULT_LAYOUT, fit="cover", zoom=1.0,
+                 shift_x=0.0, shift_y=0.0, fill="black", main_window=None, scale="1",
+                 sync_windows_pixels=True, quality=2):
+    """Render a physically aligned spanned static image wallpaper atomically via local temp."""
+    lay = load_layout(layout_path)
+    if sync_windows_pixels:
+        try:
+            win_by_name = {w["name"].upper(): w for w in windows_monitors()}
+            for m in lay["monitors"]:
+                w = win_by_name.get(m["name"].upper())
+                if w:
+                    m["pixelX"] = w["pixelX"]
+                    m["pixelY"] = w["pixelY"]
+        except Exception:
+            pass
+    vw, vh, _fps, _dur = probe(src_path)
+    ns = argparse.Namespace(
+        fit=fit, zoom=float(zoom), shift_x=float(shift_x), shift_y=float(shift_y),
+        scale=scale, fill=fill, main_window=main_window,
+    )
+    p = plan(lay, vw, vh, ns)
+    graph = "[0:v]format=rgb24[r0];" + stitch_graph(p, "1", fill).replace("[0:v]", "[r0]").replace("format=yuv420p", "format=rgb24")
+    ext = os.path.splitext(out_path)[1].lower() or ".jpg"
+    q_args = ["-q:v", str(int(quality))] if ext in (".jpg", ".jpeg") else []
+    ff = find_tool("ffmpeg")
+    fd, tmp_path = tempfile.mkstemp(prefix="spanimg_", suffix=ext)
+    os.close(fd)
+    try:
+        r = subprocess.run(
+            [ff, "-hide_banner", "-loglevel", "error", "-y", "-loop", "1", "-i", src_path,
+             *extra_inputs(fill), "-filter_complex", graph, "-map", "[out]",
+             "-frames:v", "1", "-update", "1", *q_args, tmp_path],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            return r.returncode, p, (r.stderr or r.stdout)[-500:]
+        out_dir = os.path.dirname(os.path.abspath(out_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        shutil.copy2(tmp_path, out_path)
+        return 0, p, ""
+    finally:
+        if os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def cmd_render_image(a):
+    """Render a physically aligned spanned static image (JPEG/PNG)."""
+    out = a.out or (os.path.splitext(a.image)[0] + "_span.jpg")
+    rc, p, err = render_image(
+        a.image, out, layout_path=a.layout, fit=a.fit, zoom=a.zoom,
+        shift_x=a.shift_x, shift_y=a.shift_y, fill=a.fill,
+        main_window=a.main_window, scale=a.scale,
+        sync_windows_pixels=not a.no_sync_pixels, quality=a.quality,
+    )
+    report(p)
+    if rc != 0:
+        sys.exit(f"ERROR rendering image:\n{err}")
+    print("Wrote", out)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Physically aligned spanned video wallpapers.")
     ap.add_argument("--layout", default=DEFAULT_LAYOUT, help="layout file (default: layout.json next to this script)")
@@ -718,6 +808,11 @@ def main():
     t = sub.add_parser("pattern", help="grid test image"); place(t)
     t.add_argument("--density", type=float, default=80, help="pattern pixels per inch")
     t.set_defaults(f=cmd_pattern)
+
+    ri = sub.add_parser("render-image", help="render a spanned static wallpaper image"); ri.add_argument("image"); place(ri)
+    ri.add_argument("--quality", type=int, default=2, help="JPEG quality 1-31 (lower = better, default 2)")
+    ri.add_argument("--no-sync-pixels", action="store_true", help="keep layout.json pixelX/Y without syncing live Windows coordinates")
+    ri.set_defaults(f=cmd_render_image)
 
     a = ap.parse_args()
     a.f(a)

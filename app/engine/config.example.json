@@ -1,9 +1,10 @@
 {
-  "library_dir": "C:\\Users\\YOUR_USER\\Documents\\Lively Wallpapers",
-  "originals_dir": "C:\\Users\\YOUR_USER\\Documents\\Lively Wallpapers\\Originals",
-  "custom_span_dir": "C:\\Users\\YOUR_USER\\Documents\\Lively Wallpapers\\CustomSpan",
-  "archive_dir": "C:\\Users\\YOUR_USER\\Documents\\Lively Wallpapers\\Archive",
-  "lively_cli": "",
+  "library_dir": "C:\\Users\\YOUR_USER\\WallpaperSuite\\wallpapers",
+  "photos_originals_dir": "C:\\Users\\YOUR_USER\\WallpaperSuite\\wallpapers\\photos\\originals",
+  "photos_spanned_dir": "C:\\Users\\YOUR_USER\\WallpaperSuite\\wallpapers\\photos\\spanned",
+  "videos_originals_dir": "C:\\Users\\YOUR_USER\\WallpaperSuite\\wallpapers\\videos\\originals",
+  "videos_spanned_dir": "C:\\Users\\YOUR_USER\\WallpaperSuite\\wallpapers\\videos\\spanned",
+  "ai_fill_dir": "C:\\Users\\YOUR_USER\\WallpaperSuite\\wallpapers\\videos\\ai-fill",
   "ai_provider": "none",
   "ai_model": ""
 }

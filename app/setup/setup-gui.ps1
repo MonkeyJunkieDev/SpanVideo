@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-Native Windows Forms Setup & Launcher GUI for SpanVideo.
+Native Windows Forms Setup & Launcher GUI for SpanWallpaper Studio.
 #>
 param([switch]$DryRun)
 
@@ -11,17 +11,7 @@ Add-Type -AssemblyName System.Drawing
 $AppRoot  = Split-Path $PSScriptRoot -Parent
 $RepoRoot = Split-Path $AppRoot -Parent
 
-function Find-DefaultLibraryDir {
-    $candidates = @(
-        (Join-Path ([Environment]::GetFolderPath('MyDocuments')) "Lively Wallpapers"),
-        (Join-Path $env:USERPROFILE "Documents\Lively Wallpapers"),
-        (Join-Path $env:USERPROFILE "OneDrive\Documents\Lively Wallpapers"),
-        (Join-Path $env:USERPROFILE "OneDrive\OneDrive Documents\Lively Wallpapers")
-    )
-    $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($found) { return $found }
-    return (Join-Path ([Environment]::GetFolderPath('MyDocuments')) "Lively Wallpapers")
-}
+$defaultInstall = Join-Path $env:USERPROFILE "WallpaperSuite"
 
 # Colors
 $cBg     = [System.Drawing.Color]::FromArgb(15, 17, 23)
@@ -35,7 +25,7 @@ $cGood   = [System.Drawing.Color]::FromArgb(31, 122, 76)
 $cDanger = [System.Drawing.Color]::FromArgb(107, 43, 58)
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "SpanVideo Setup"
+$form.Text = "SpanWallpaper Studio Setup"
 $form.Size = New-Object System.Drawing.Size(700, 610)
 $form.MinimumSize = New-Object System.Drawing.Size(660, 560)
 $form.StartPosition = "CenterScreen"
@@ -44,14 +34,14 @@ $form.ForeColor = $cText
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
 
 $lblTitle = New-Object System.Windows.Forms.Label
-$lblTitle.Text = "SpanVideo Setup"
+$lblTitle.Text = "SpanWallpaper Studio Setup"
 $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 15, [System.Drawing.FontStyle]::Bold)
 $lblTitle.Location = New-Object System.Drawing.Point(20, 14)
 $lblTitle.AutoSize = $true
 $form.Controls.Add($lblTitle)
 
 $lblSub = New-Object System.Windows.Forms.Label
-$lblSub.Text = "Install or update SpanVideo, create a Desktop shortcut, and configure optional extras."
+$lblSub.Text = "Install or update SpanWallpaper Studio (photos, built-in mpv videos, synced screensavers, and RGB)."
 $lblSub.ForeColor = $cMuted
 $lblSub.Location = New-Object System.Drawing.Point(22, 46)
 $lblSub.AutoSize = $true
@@ -72,7 +62,7 @@ $lblInst.AutoSize = $true
 $pnlPaths.Controls.Add($lblInst)
 
 $txtInst = New-Object System.Windows.Forms.TextBox
-$txtInst.Text = (Join-Path $env:USERPROFILE "WallpaperSuite")
+$txtInst.Text = $defaultInstall
 $txtInst.Location = New-Object System.Drawing.Point(14, 34)
 $txtInst.Size = New-Object System.Drawing.Size(520, 25)
 $txtInst.BackColor = $cInput
@@ -91,13 +81,13 @@ $btnBrowseInst.Anchor = "Top,Right"
 $pnlPaths.Controls.Add($btnBrowseInst)
 
 $lblLib = New-Object System.Windows.Forms.Label
-$lblLib.Text = "Lively Wallpapers Folder:"
+$lblLib.Text = "Wallpapers Folder (photos + videos):"
 $lblLib.Location = New-Object System.Drawing.Point(14, 66)
 $lblLib.AutoSize = $true
 $pnlPaths.Controls.Add($lblLib)
 
 $txtLib = New-Object System.Windows.Forms.TextBox
-$txtLib.Text = Find-DefaultLibraryDir
+$txtLib.Text = (Join-Path $defaultInstall "wallpapers")
 $txtLib.Location = New-Object System.Drawing.Point(14, 86)
 $txtLib.Size = New-Object System.Drawing.Size(520, 25)
 $txtLib.BackColor = $cInput
@@ -118,7 +108,13 @@ $pnlPaths.Controls.Add($btnBrowseLib)
 $btnBrowseInst.Add_Click({
     $d = New-Object System.Windows.Forms.FolderBrowserDialog
     $d.SelectedPath = $txtInst.Text
-    if ($d.ShowDialog() -eq "OK") { $txtInst.Text = $d.SelectedPath }
+    if ($d.ShowDialog() -eq "OK") {
+        $oldDefault = Join-Path $txtInst.Text "wallpapers"
+        $txtInst.Text = $d.SelectedPath
+        if ($txtLib.Text -eq $oldDefault) {
+            $txtLib.Text = Join-Path $d.SelectedPath "wallpapers"
+        }
+    }
 })
 $btnBrowseLib.Add_Click({
     $d = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -135,7 +131,7 @@ $pnlOpts.Anchor = "Top,Left,Right"
 $form.Controls.Add($pnlOpts)
 
 $chkCore = New-Object System.Windows.Forms.CheckBox
-$chkCore.Text = "SpanVideo Core + Studio Desktop App (Required — installs Python/FFmpeg if missing)"
+$chkCore.Text = "Studio Core + Built-in mpv Video Engine (Required — installs Python, FFmpeg & mpv if missing)"
 $chkCore.Checked = $true
 $chkCore.Enabled = $false
 $chkCore.Location = New-Object System.Drawing.Point(14, 12)
@@ -143,14 +139,14 @@ $chkCore.AutoSize = $true
 $pnlOpts.Controls.Add($chkCore)
 
 $chkDesktop = New-Object System.Windows.Forms.CheckBox
-$chkDesktop.Text = "Create Desktop shortcut ('SpanVideo Studio')"
+$chkDesktop.Text = "Create Desktop shortcut ('SpanWallpaper Studio')"
 $chkDesktop.Checked = $true
 $chkDesktop.Location = New-Object System.Drawing.Point(14, 40)
 $chkDesktop.AutoSize = $true
 $pnlOpts.Controls.Add($chkDesktop)
 
 $chkAuto = New-Object System.Windows.Forms.CheckBox
-$chkAuto.Text = "Optional: Lively Automation (10-min rotation, game auto-pause, hotkeys — AutoHotkey v2)"
+$chkAuto.Text = "Optional: Desktop Automation (synced screensaver, hotkeys, RGB watcher — AutoHotkey v2)"
 $chkAuto.Checked = $false
 $chkAuto.Location = New-Object System.Drawing.Point(14, 68)
 $chkAuto.AutoSize = $true
@@ -269,9 +265,9 @@ $timer.Add_Tick({
         $script:activeProc = $null
         Set-ButtonsEnabled $true
         if ($rc -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show("$($script:actionName) completed successfully!", "SpanVideo Setup", "OK", "Information") | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("$($script:actionName) completed successfully!", "SpanWallpaper Studio Setup", "OK", "Information") | Out-Null
         } else {
-            [System.Windows.Forms.MessageBox]::Show("$($script:actionName) finished with errors (code $rc). Check the log above.", "SpanVideo Setup", "OK", "Error") | Out-Null
+            [System.Windows.Forms.MessageBox]::Show("$($script:actionName) finished with errors (code $rc). Check the log above.", "SpanWallpaper Studio Setup", "OK", "Error") | Out-Null
         }
     }
 })
@@ -282,8 +278,8 @@ function Start-ScriptAsync([string]$title, [string]$scriptPath, [string[]]$argLi
     Set-ButtonsEnabled $false
     $script:actionName = $title
     $guid = [Guid]::NewGuid().ToString("N")
-    $script:outFile = Join-Path $env:TEMP "spanvideo-$guid.out.log"
-    $script:errFile = Join-Path $env:TEMP "spanvideo-$guid.err.log"
+    $script:outFile = Join-Path $env:TEMP "spanwallpaper-$guid.out.log"
+    $script:errFile = Join-Path $env:TEMP "spanwallpaper-$guid.err.log"
     $script:outPos = 0
     $script:errPos = 0
     $fullArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $scriptPath) + $argList
@@ -294,14 +290,14 @@ function Start-ScriptAsync([string]$title, [string]$scriptPath, [string[]]$argLi
 $btnInstall.Add_Click({
     $args = @("-InstallDir", $txtInst.Text.Trim(), "-LibraryDir", $txtLib.Text.Trim())
     if ($chkDesktop.Checked) { $args += "-CreateDesktopShortcut" }
-    if ($chkAuto.Checked)    { $args += "-WithLivelyAutomation" }
+    if ($chkAuto.Checked)    { $args += "-WithDesktopAutomation" }
     if ($chkRgb.Checked)     { $args += "-WithRgbSync" }
     Start-ScriptAsync "Install / Update" (Join-Path $PSScriptRoot "install.ps1") $args
 })
 
 $btnUninstall.Add_Click({
     $res = [System.Windows.Forms.MessageBox]::Show(
-        "Remove SpanVideo from '$($txtInst.Text.Trim())', shortcuts, and scheduled tasks?`n`nYour wallpaper videos in Originals, CustomSpan, and Archive will NOT be deleted.",
+        "Remove SpanWallpaper Studio app files, shortcuts, and scheduled tasks?`n`nYour wallpapers folder will NOT be deleted.",
         "Confirm Uninstall", "YesNo", "Warning")
     if ($res -ne "Yes") { return }
     Start-ScriptAsync "Uninstall" (Join-Path $PSScriptRoot "uninstall.ps1") @("-InstallDir", $txtInst.Text.Trim(), "-Force")

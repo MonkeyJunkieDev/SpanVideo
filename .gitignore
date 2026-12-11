@@ -3,6 +3,9 @@ app/engine/config.json
 app/engine/config.local.json
 app/engine/layout.json
 app/engine/framing.json
+app/engine/framing-static.json
+app/engine/.render-state.json
+app/engine/playback-state.json
 app/engine/render_all.log
 app/engine/Ready/
 app/engine/AI-fill/*_extend.png
@@ -10,6 +13,7 @@ app/engine/AI-fill/*_filled.*
 app/engine/AI-fill/kit.json
 app/engine/pattern_spanned.png
 app/engine/preview_*.png
+wallpapers/
 
 # Compiled binaries and local caches/logs
 *.dll
@@ -18,6 +22,8 @@ app/engine/preview_*.png
 *.old
 __pycache__/
 *.pyc
+app/extras/desktop-automation/sync.log
+app/extras/rgb-sync/rgb-config.json
 app/extras/rgb-sync/rgb-colours.json
 app/extras/rgb-sync/rgb-last.txt
 app/extras/rgb-sync/rgb-request.txt

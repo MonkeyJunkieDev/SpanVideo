@@ -3,7 +3,7 @@ setlocal
 where python >nul 2>&1
 if errorlevel 1 (
     echo Python 3 is not installed yet.
-    echo Double-click "Setup SpanVideo.cmd" in this folder to install SpanVideo and prerequisites automatically.
+    echo Double-click "Setup SpanWallpaper.cmd" in this folder to install SpanWallpaper Studio and prerequisites automatically.
     echo.
     pause
     exit /b 1
