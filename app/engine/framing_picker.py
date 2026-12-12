@@ -1584,8 +1584,6 @@ function drawAll() {
   const padT = Math.max(0, -Math.min(...crops.map(c => c.cy)));
   const padR = Math.max(0, Math.max(...crops.map(c => c.cx + c.cw)) - STATE.vw);
   const padB = Math.max(0, Math.max(...crops.map(c => c.cy + c.ch)) - STATE.vh);
-  const padR = Math.max(0, Math.max(...crops.map(c => c.cx + c.cw)) - STATE.vw);
-  const padB = Math.max(0, Math.max(...crops.map(c => c.cy + c.ch)) - STATE.vh);
   const hint = document.getElementById('overflowHint');
   const srcWord = STATE.view === 'photos' ? 'source image' : 'source video';
   if (padL + padT + padR + padB > 4) {
