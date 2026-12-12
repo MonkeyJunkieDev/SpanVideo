@@ -10,6 +10,7 @@ InstallMouseHook true, true
 ;   Win+Shift+Home   put the PC to sleep (S3)
 ;   Win+PgUp         next photo/video wallpaper (or force RGB re-sync if single static item)
 ;   Win+PgDn         pause/resume automatic video rotation
+;   F3               open/toggle Windows Task View (App Exposé)
 ;   Esc / mouse / key dismisses the screensaver and frees memory immediately
 ;
 ; Standalone desktop automation with no Lively dependency.
@@ -652,6 +653,16 @@ $#PgDn:: {
         ShowBanner("Toggled video pause/resume")
         Log("hotkey: Win+PgDn -> toggle video pause")
     }
+}
+
+$F3:: {
+    global ScreensaverActive
+    if ScreensaverActive {
+        StopScreensaverNow("F3")
+        return
+    }
+    Log("hotkey: F3 -> Task View (Win+Tab)")
+    Send "#{Tab}"
 }
 
 #HotIf ScreensaverActive

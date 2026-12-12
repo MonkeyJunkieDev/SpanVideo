@@ -58,7 +58,7 @@ $log = Join-Path $here 'rgb.log'
 function Write-Log($m) { try { Add-Content -Path $log -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) } catch {} }
 try { if ((Get-Item $log -ErrorAction Stop).Length -gt 500KB) { Move-Item $log "$log.old" -Force } } catch {}
 
-$script:RgbCfg = @{ pastel_strength = 0.5; fallback_hex = 'aa60ff' }
+$script:RgbCfg = @{ pastel_strength = 0.25; fallback_hex = 'aa60ff' }
 $rgbCfgPath = Join-Path $here 'rgb-config.json'
 if (Test-Path -LiteralPath $rgbCfgPath) {
     try {
@@ -457,12 +457,16 @@ function Format-LedColour([double]$r, [double]$g, [double]$b) {
     $mx = [Math]::Max($r, [Math]::Max($g, $b)); $mn = [Math]::Min($r, [Math]::Min($g, $b))
     $s0 = if ($mx -gt 0) { ($mx - $mn) / $mx } else { 0 }
     $h = $c.GetHue()
-    $isYellow = ($h -ge 40 -and $h -le 72)
     $pStr = [double]$script:RgbCfg.pastel_strength
-    if ($isYellow) {
-        $minS = 0.62 + 0.12 * $pStr; $maxS = 0.72 + 0.14 * $pStr
+    if ($h -le 42 -or $h -ge 342) {
+        # Warm fiery red/orange/amber: keep high saturation so LEDs stay rich fiery orange/red, never peach
+        $minS = 0.92 - 0.16 * $pStr; $maxS = 1.00 - 0.10 * $pStr
+    } elseif ($h -le 72) {
+        # Yellow/gold: prevent pale white/cream wash
+        $minS = 0.86 - 0.18 * $pStr; $maxS = 0.98 - 0.12 * $pStr
     } else {
-        $minS = 0.50 + 0.18 * $pStr; $maxS = 0.62 + 0.24 * $pStr
+        # Cool/green/cyan/blue/purple/lilac: smooth pastel control (0 = vivid, 1 = soft pastel, never white)
+        $minS = 0.84 - 0.28 * $pStr; $maxS = 0.96 - 0.24 * $pStr
     }
     $s = [Math]::Min($maxS, [Math]::Max($minS, $minS + ($maxS - $minS) * [Math]::Min(1.0, [Math]::Max(0.0, ($s0 - 0.20) / 0.60))))
     $hh = $h / 60.0; $i = [Math]::Floor($hh) % 6; $f = $hh - [Math]::Floor($hh); $p = 1 - $s; $q = 1 - $s * $f; $t = 1 - $s * (1 - $f)
