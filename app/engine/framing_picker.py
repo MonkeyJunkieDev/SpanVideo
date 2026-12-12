@@ -296,7 +296,7 @@ def apply_windows_span_wallpaper(image_path, position=5):
         "    void GetSlideshowOptions(out uint options, out uint slideshowTick);\n"
         "    void AdvanceSlideshow([MarshalAs(UnmanagedType.LPWStr)] string monitorID, int direction);\n"
         "    int GetStatus();\n"
-        "    bool Enable([MarshalAs(UnmanagedType.Bool)] bool enable);\n"
+        "    void Enable([MarshalAs(UnmanagedType.Bool)] bool enable);\n"
         "}\n"
         "[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }\n"
         "public static class WinSpanApply {\n"
@@ -309,8 +309,10 @@ def apply_windows_span_wallpaper(image_path, position=5):
         "            dw.Enable(true);\n"
         "            dw.SetPosition(pos);\n"
         "            dw.SetWallpaper(null, path);\n"
-        "        } catch {\n"
-        "            SystemParametersInfoW(0x0014, 0, path, 3);\n"
+        "        } catch (Exception ex) {\n"
+        "            if (!SystemParametersInfoW(0x0014, 0, path, 3)) {\n"
+        "                throw new Exception(\"IDesktopWallpaper & SystemParametersInfoW failed: \" + ex.Message);\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -388,7 +390,10 @@ def apply_windows_span_slideshow(folder_path, default_tick_ms=60000, tick_ms=Non
         "            Marshal.Release(itemPtr);\n"
         "        }\n"
         "        dw.SetSlideshowOptions(opts, tick);\n"
-        "        dw.AdvanceSlideshow(null, 0);\n"
+        "        for (int i = 0; i < 8; i++) {\n"
+        "            try { dw.AdvanceSlideshow(null, 0); break; }\n"
+        "            catch { if (i == 7) throw; System.Threading.Thread.Sleep(250); }\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "'@; "
@@ -399,6 +404,20 @@ def apply_windows_span_slideshow(folder_path, default_tick_ms=60000, tick_ms=Non
     if r.returncode != 0:
         return False, (r.stderr or r.stdout)[-300:]
     return True, "Applied folder as Windows slideshow."
+
+
+def get_cached_wallpaper_name():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as k:
+            raw, _ = winreg.QueryValueEx(k, "TranscodedImageCache")
+        if isinstance(raw, (bytes, bytearray)) and len(raw) > 24:
+            p = raw[24:].decode("utf-16le", errors="ignore").split("\x00", 1)[0].strip()
+            if p:
+                return os.path.basename(p)
+    except Exception:
+        pass
+    return ""
 
 
 def get_active_windows_wallpaper():
@@ -1948,7 +1967,9 @@ async function loadDesktopTab() {
       : 'Stopped (0 MB video RAM)';
     document.getElementById('deskLiveStatus').innerHTML =
       `<b>Mode:</b> <code>${st.mode || 'photo_slideshow'}</code> &nbsp;|&nbsp; <b>Video Engine:</b> ${engTxt}` +
-      (st.video_active ? ` &nbsp;|&nbsp; <b>Active Video:</b> <code>${st.video_active}</code>` : '');
+      (st.video_active && (st.mode || '').startsWith('video')
+        ? ` &nbsp;|&nbsp; <b>Active Video:</b> <code>${st.video_active}</code>`
+        : (d.active_photo ? ` &nbsp;|&nbsp; <b>Active Photo:</b> <code>${d.active_photo}</code>` : ''));
   } catch {}
 }
 
@@ -2390,7 +2411,7 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if u.path == "/api/playback/state":
-            self._send_json({"ok": True, "state": ve.load_state(), "engine": ve.get_status()})
+            self._send_json({"ok": True, "state": ve.load_state(), "engine": ve.get_status(), "active_photo": get_cached_wallpaper_name()})
             return
         if u.path == "/api/rgb/config":
             qs = urllib.parse.parse_qs(u.query)
@@ -2913,8 +2934,8 @@ class Handler(BaseHTTPRequestHandler):
                 rstate[name] = _static_sig(src, fr.get(name))
                 save_static_render_state(folder, rstate)
                 ve.cmd_stop()
-                ve.save_state({"mode": "photo_single"})
-                ok_ap, msg_ap = apply_windows_span_wallpaper(out)
+                st_cur = ve.save_state({"mode": "photo_single"})
+                ok_ap, msg_ap = apply_windows_span_wallpaper(out, position=int(st_cur.get("photo_fit", 5)))
                 if not ok_ap:
                     self._send_json({"ok": False, "error": f"Rendered, but setting wallpaper failed: {msg_ap}"}, 500)
                     return

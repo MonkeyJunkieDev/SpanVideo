@@ -461,6 +461,12 @@ def _create_host_window(workerw):
 
 
 def _refresh_desktop():
+    # Notify Windows Explorer to repaint the native wallpaper layer after WorkerW child exits
+    user32.SystemParametersInfoW(0x0014, 0, None, 0x0002)
+    progman = user32.FindWindowW("Progman", None)
+    if progman and user32.IsWindow(progman):
+        # RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW
+        user32.RedrawWindow(progman, None, 0, 0x0585)
     user32.InvalidateRect(0, None, True)
     user32.UpdateWindow(0)
 
