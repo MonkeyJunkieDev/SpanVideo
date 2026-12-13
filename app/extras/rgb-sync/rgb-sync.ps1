@@ -58,7 +58,7 @@ $log = Join-Path $here 'rgb.log'
 function Write-Log($m) { try { Add-Content -Path $log -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) } catch {} }
 try { if ((Get-Item $log -ErrorAction Stop).Length -gt 500KB) { Move-Item $log "$log.old" -Force } } catch {}
 
-$script:RgbCfg = @{ pastel_strength = 0.25; fallback_hex = 'aa60ff' }
+$script:RgbCfg = @{ pastel_strength = 0.40; fallback_hex = 'aa60ff' }
 $rgbCfgPath = Join-Path $here 'rgb-config.json'
 if (Test-Path -LiteralPath $rgbCfgPath) {
     try {
@@ -459,14 +459,14 @@ function Format-LedColour([double]$r, [double]$g, [double]$b) {
     $h = $c.GetHue()
     $pStr = [double]$script:RgbCfg.pastel_strength
     if ($h -le 42 -or $h -ge 342) {
-        # Warm fiery red/orange/amber: keep high saturation so LEDs stay rich fiery orange/red, never peach
-        $minS = 0.92 - 0.16 * $pStr; $maxS = 1.00 - 0.10 * $pStr
+        # Warm fiery orange/red: stay true bright fiery orange/red (avoid peach wash or dark burnt red)
+        $minS = 0.88 - 0.14 * $pStr; $maxS = 0.94 - 0.10 * $pStr
     } elseif ($h -le 72) {
         # Yellow/gold: prevent pale white/cream wash
-        $minS = 0.86 - 0.18 * $pStr; $maxS = 0.98 - 0.12 * $pStr
+        $minS = 0.82 - 0.16 * $pStr; $maxS = 0.92 - 0.12 * $pStr
     } else {
-        # Cool/green/cyan/blue/purple/lilac: smooth pastel control (0 = vivid, 1 = soft pastel, never white)
-        $minS = 0.84 - 0.28 * $pStr; $maxS = 0.96 - 0.24 * $pStr
+        # Cool/green/cyan/blue/purple/lilac: light, airy, luminous like approved video palettes
+        $minS = 0.78 - 0.30 * $pStr; $maxS = 0.90 - 0.26 * $pStr
     }
     $s = [Math]::Min($maxS, [Math]::Max($minS, $minS + ($maxS - $minS) * [Math]::Min(1.0, [Math]::Max(0.0, ($s0 - 0.20) / 0.60))))
     $hh = $h / 60.0; $i = [Math]::Floor($hh) % 6; $f = $hh - [Math]::Floor($hh); $p = 1 - $s; $q = 1 - $s * $f; $t = 1 - $s * (1 - $f)
@@ -474,11 +474,24 @@ function Format-LedColour([double]$r, [double]$g, [double]$b) {
     return ('{0:x2}{1:x2}{2:x2}' -f [int]($rgb[0] * 255), [int]($rgb[1] * 255), [int]($rgb[2] * 255))
 }
 
-# Per-channel LED calibration (linear LEDs vs sRGB screen colours):
-#   board (MSI JARGB1 fans + JARGB3 AIO): 2.2 R/G/B (linear WS2812B LEDs)
-#   ram   (G.Skill DDR5 ENE DRAM):        2.0 R, 2.4 G (stronger green LED), 2.0 B
-#   kb    (NuPhy Kick75 via NuPhyIO):     1.0 R/G/B (firmware handles gamma; send true sRGB directly)
-$LedGamma = @{ board = @(2.2, 2.2, 2.2); ram = @(2.0, 2.4, 2.0); kb = @(1.0, 1.0, 1.0) }
+function Get-CompanionWaveHex([string]$hex) {
+    Add-Type -AssemblyName System.Drawing
+    $c0 = ConvertFrom-HexColour $hex
+    $col = [System.Drawing.Color]::FromArgb($c0[0], $c0[1], $c0[2])
+    $mx = [Math]::Max($c0[0], [Math]::Max($c0[1], $c0[2]))
+    $mn = [Math]::Min($c0[0], [Math]::Min($c0[1], $c0[2]))
+    $s0 = if ($mx -gt 0) { ($mx - $mn) / [double]$mx } else { 0.7 }
+    $h = $col.GetHue()
+    $shift = if ($h -le 50 -or $h -ge 330) { 22.0 } else { -22.0 }
+    $h2 = (($h + $shift) % 360.0 + 360.0) % 360.0
+    $s2 = [Math]::Max(0.58, $s0 - 0.10)
+    $hh = $h2 / 60.0; $i = [Math]::Floor($hh) % 6; $f = $hh - [Math]::Floor($hh); $p = 1 - $s2; $q = 1 - $s2 * $f; $t = 1 - $s2 * (1 - $f)
+    $rgb = switch ($i) { 0 { 1, $t, $p } 1 { $q, 1, $p } 2 { $p, 1, $t } 3 { $p, $q, 1 } 4 { $t, $p, 1 } default { 1, $p, $q } }
+    return ('{0:x2}{1:x2}{2:x2}' -f [int]($rgb[0] * 255), [int]($rgb[1] * 255), [int]($rgb[2] * 255))
+}
+
+# Per-channel LED calibration (balanced to avoid dark/deep midtone crush on ARGB fans & RAM):
+$LedGamma = @{ board = @(1.65, 1.65, 1.65); ram = @(1.6, 1.85, 1.6); kb = @(1.0, 1.0, 1.0) }
 function ConvertTo-LedHex([string]$hex, [string]$device = 'board') {
     $c = ConvertFrom-HexColour $hex; $gm = $LedGamma[$device]
     $o = for ($k = 0; $k -lt 3; $k++) { [int][Math]::Round([Math]::Pow($c[$k] / 255.0, $gm[$k]) * 255) }
@@ -665,9 +678,10 @@ try {
     $fourth = if ($secondaries.Count -gt 2) { [string]$secondaries[2] } else { $second }
     $wave   = if ($secondaries.Count -ge 3) { @($second, $third, $fourth, $third) }
               elseif ($secondaries.Count -eq 2) { @($second, $third, $second, $third) }
-              else { @($second, $second, $second, $second) }
+              elseif ($second -ne $primary) { @($primary, $second, $primary, $second) }
+              else { $comp = Get-CompanionWaveHex $primary; @($primary, $comp, $primary, $comp) }
 
-    # 1. Instant USB HID updates FIRST: Fans + AIO (secondaries), then Keyboard (backlight = secondary, side = primary)
+    # 1. Instant USB HID updates FIRST: Fans + AIO (always multi-colour Wave), then Keyboard (backlight = secondary, side = primary)
     $t0 = $swTotal.ElapsedMilliseconds
     Set-BoardEffect 0x01 $wave 0x03
     $tBoard = $swTotal.ElapsedMilliseconds - $t0
@@ -683,6 +697,6 @@ try {
     $ramMsg = if ($NoRam) { 'skipped' } else { try { Set-RamColour $primary 'Chase Fade' } catch { "failed: $($_.Exception.Message)" } }
     $tRam = $swTotal.ElapsedMilliseconds - $t2
 
-    Write-Log ("[{0}ms: board={1} kb={2} ram={3}]  primary #{4} -> RAM ({5}) + side #{6} | secondaries {7} -> wave + keys #{8} | kb ({9})  - {10}" -f `
-        $swTotal.ElapsedMilliseconds, $tBoard, $tKb, $tRam, $primary, $ramMsg, $kbSideHex, (($secondaries | ForEach-Object { '#' + $_ }) -join ','), $kbBackHex, $kbMsg, ($titles -join ' + '))
+    Write-Log ("[{0}ms: board={1} kb={2} ram={3}]  primary #{4} -> RAM ({5}) + side #{6} | wave ({7}) + keys #{8} | kb ({9})  - {10}" -f `
+        $swTotal.ElapsedMilliseconds, $tBoard, $tKb, $tRam, $primary, $ramMsg, $kbSideHex, ($wave -join ','), $kbBackHex, $kbMsg, ($titles -join ' + '))
 } catch { Write-Log ("ERROR " + $_.Exception.Message); exit 1 } finally { [System.GC]::Collect() }

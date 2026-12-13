@@ -37,6 +37,7 @@ global SSMouseY := 0
 global SSStartTick := 0
 global SSStopTick := 0
 global SSGUIs := []
+global SSPics := []
 global SSBitmaps := []
 
 DirCreate SuiteDir "\rgb"
@@ -393,11 +394,12 @@ ResourcePurgeCheck() {
 
 ; ---------- Current-wallpaper static screensaver ----------
 ClearScreensaverGraphics() {
-    global SSGUIs, SSBitmaps
+    global SSGUIs, SSPics, SSBitmaps
     for g in SSGUIs {
         try g.Destroy()
     }
     SSGUIs := []
+    SSPics := []
     for hBmp in SSBitmaps {
         if hBmp
             try DllCall("gdi32\DeleteObject", "Ptr", hBmp)
@@ -486,10 +488,7 @@ BuildMonitorBitmap(imgPath, pos, bgColor, mon, vx0, vy0, vw, vh) {
 }
 
 ShowStaticScreensaver(st := "") {
-    global ScreensaverActive, SSWatchArmed, SSGUIs, SSBitmaps, ChangesSincePurge
-    SetTimer ArmScreensaverWatch, 0
-    SetTimer ScreensaverDismissWatch, 0
-    ClearScreensaverGraphics()
+    global ScreensaverActive, SSWatchArmed, SSGUIs, SSPics, SSBitmaps, ChangesSincePurge
 
     if !IsObject(st)
         st := GetDesktopState()
@@ -504,35 +503,81 @@ ShowStaticScreensaver(st := "") {
     }
     vw := Max(1, vx1 - vx0), vh := Max(1, vy1 - vy0)
 
+    validMons := []
+    for m in st.monitors {
+        if ((m.r - m.l) > 0 && (m.b - m.t) > 0)
+            validMons.Push(m)
+    }
+    if !validMons.Length
+        return
+
+    newBmps := []
     hGdip := DllCall("LoadLibrary", "Str", "gdiplus", "Ptr")
     token := 0
     si := Buffer(24, 0)
     NumPut("UInt", 1, si, 0)
     if (DllCall("gdiplus\GdiplusStartup", "Ptr*", &token, "Ptr", si, "Ptr", 0) = 0) {
         try {
-            bgHex := st.bgHex
-            for m in st.monitors {
-                mw := m.r - m.l, mh := m.b - m.t
-                if (mw <= 0 || mh <= 0)
-                    continue
-                hBmp := BuildMonitorBitmap(m.path, st.pos, st.bgColor, m, vx0, vy0, vw, vh)
-                g := Gui("-Caption +AlwaysOnTop +ToolWindow -DPIScale")
-                g.BackColor := bgHex
-                g.MarginX := 0, g.MarginY := 0
-                if hBmp {
-                    SSBitmaps.Push(hBmp)
-                    pic := g.AddPicture("x0 y0 w" mw " h" mh " +0xE") ; SS_BITMAP
-                    SendMessage(0x0172, 0, hBmp, pic.Hwnd) ; STM_SETIMAGE, IMAGE_BITMAP
-                }
-                g.Show(Format("x{} y{} w{} h{} NoActivate", m.l, m.t, mw, mh))
-                SSGUIs.Push(g)
-            }
+            for m in validMons
+                newBmps.Push(BuildMonitorBitmap(m.path, st.pos, st.bgColor, m, vx0, vy0, vw, vh))
         } finally {
             DllCall("gdiplus\GdiplusShutdown", "Ptr", token)
         }
     }
     if hGdip
         DllCall("FreeLibrary", "Ptr", hGdip)
+
+    ; Seamless in-place bitmap swap when screensaver is already active (zero desktop flash)
+    if (ScreensaverActive && SSGUIs.Length = validMons.Length && SSPics.Length = validMons.Length && newBmps.Length = validMons.Length) {
+        Loop newBmps.Length {
+            idx := A_Index
+            newBmp := newBmps[idx]
+            if newBmp {
+                oldBmp := SSBitmaps[idx]
+                SendMessage(0x0172, 0, newBmp, SSPics[idx].Hwnd) ; STM_SETIMAGE, IMAGE_BITMAP
+                SSBitmaps[idx] := newBmp
+                if oldBmp
+                    try DllCall("gdi32\DeleteObject", "Ptr", oldBmp)
+            }
+        }
+        ChangesSincePurge += 1
+        Log("static screensaver updated seamlessly (" SSGUIs.Length " monitor(s))")
+        return
+    }
+
+    SetTimer ArmScreensaverWatch, 0
+    SetTimer ScreensaverDismissWatch, 0
+    oldGuis := SSGUIs
+    oldBmps := SSBitmaps
+    SSGUIs := []
+    SSPics := []
+    SSBitmaps := []
+
+    bgHex := st.bgHex
+    Loop validMons.Length {
+        idx := A_Index
+        m := validMons[idx]
+        mw := m.r - m.l, mh := m.b - m.t
+        hBmp := (idx <= newBmps.Length) ? newBmps[idx] : 0
+        g := Gui("-Caption +AlwaysOnTop +ToolWindow -DPIScale")
+        g.BackColor := bgHex
+        g.MarginX := 0, g.MarginY := 0
+        if hBmp {
+            SSBitmaps.Push(hBmp)
+            pic := g.AddPicture("x0 y0 w" mw " h" mh " +0xE") ; SS_BITMAP
+            SendMessage(0x0172, 0, hBmp, pic.Hwnd) ; STM_SETIMAGE, IMAGE_BITMAP
+            SSPics.Push(pic)
+        }
+        g.Show(Format("x{} y{} w{} h{} NoActivate", m.l, m.t, mw, mh))
+        SSGUIs.Push(g)
+    }
+
+    for og in oldGuis
+        try og.Destroy()
+    for ob in oldBmps {
+        if ob
+            try DllCall("gdi32\DeleteObject", "Ptr", ob)
+    }
 
     if !SSGUIs.Length
         return

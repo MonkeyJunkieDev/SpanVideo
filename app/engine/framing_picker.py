@@ -610,7 +610,7 @@ def render_custom_video(src_path, out_path, mode="plain", mwin=""):
 
 def load_rgb_config():
     p = os.path.join(RGB_DIR, "rgb-config.json")
-    cfg = {"pastel_strength": 0.25, "fallback_hex": "aa60ff"}
+    cfg = {"pastel_strength": 0.4, "fallback_hex": "aa60ff"}
     try:
         with open(p, encoding="utf-8") as f:
             d = json.load(f)
@@ -1083,8 +1083,8 @@ HTML = r"""<!doctype html>
           <p>Applies automatically whenever static photos or video wallpapers change (excluding white/grey washes). Saved to <code>rgb\rgb-config.json</code>.</p>
           <div class="row">
             <div class="ctrl">
-              <label>Pastel Softness <span id="rgbPastelVal">25%</span> <small style="color:var(--muted)">(0% Vivid &rarr; 100% Soft Pastel)</small></label>
-              <input id="rgbPastelSlider" type="range" min="0" max="1" step="0.05" value="0.25" oninput="document.getElementById('rgbPastelVal').textContent=Math.round(this.value*100)+'%'">
+              <label>Pastel Softness <span id="rgbPastelVal">40%</span> <small style="color:var(--muted)">(0% Vivid &rarr; 100% Soft Pastel)</small></label>
+              <input id="rgbPastelSlider" type="range" min="0" max="1" step="0.05" value="0.4" oninput="document.getElementById('rgbPastelVal').textContent=Math.round(this.value*100)+'%'">
             </div>
             <div class="ctrl">
               <label>Fallback Colour (Monochrome/Dark)</label>
@@ -2015,8 +2015,8 @@ async function loadRgbTab() {
     const d = await r.json();
     if (!d.ok) return;
     const cfg = d.config || {};
-    document.getElementById('rgbPastelSlider').value = String(cfg.pastel_strength ?? 0.25);
-    document.getElementById('rgbPastelVal').textContent = Math.round((cfg.pastel_strength ?? 0.25) * 100) + '%';
+    document.getElementById('rgbPastelSlider').value = String(cfg.pastel_strength ?? 0.4);
+    document.getElementById('rgbPastelVal').textContent = Math.round((cfg.pastel_strength ?? 0.4) * 100) + '%';
     document.getElementById('rgbFallbackPicker').value = '#' + (cfg.fallback_hex || 'aa60ff');
     if (d.override && d.override.palette && d.override.palette.length) {
       const p = d.override.palette;
