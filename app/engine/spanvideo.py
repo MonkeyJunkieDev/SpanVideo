@@ -356,22 +356,16 @@ def src_graph(p, fill, inp="0:v", out="src"):
         return f"[{inp}]null[{out}]"
     up = lambda v: int(math.ceil(v / 2.0)) * 2
     PW, PH = up(vw + padL + padR), up(vh + padT + padB)
-    if fill == "mirror" and (padL > vw or padR > vw or padT > vh or padB > vh):
-        fill = "black"
-    if fill == "mirror" and padL <= vw and padR <= vw and padT <= vh and padB <= vh:
-        # Seamless inset + overlap + smoothstep feathering so mirrored regions blend naturally without a crease
-        ev2 = lambda v: max(0, (int(v) // 2) * 2)
-        insetX = ev2(min(64, max(8, vw * 0.01)))
-        insetX = ev2(min(insetX, max(0, vw - max(padL, padR))))
-        fx = ev2(max(48, vw * 0.05))
-        ovL = ev2(min(fx, vw // 3, max(0, vw - padL - insetX))) if padL else 0
-        ovR = ev2(min(fx, vw // 3, max(0, vw - padR - insetX))) if padR else 0
-
-        insetY = ev2(min(64, max(8, vh * 0.01)))
-        insetY = ev2(min(insetY, max(0, vh - max(padT, padB))))
-        fy = ev2(max(48, vh * 0.05))
-        ovT = ev2(min(fy, vh // 3, max(0, vh - padT - insetY))) if padT else 0
-        ovB = ev2(min(fy, vh // 3, max(0, vh - padB - insetY))) if padB else 0
+    if fill == "mirror":
+        # Clean edge-to-edge alternating mirror fill (no shifted overlap / ghosting).
+        # Trim 2 px on padded edges to drop faint compression borders while preserving exact PW x PH canvas.
+        tL = 2 if (padL > 0 and vw >= 8) else 0
+        tR = 2 if (padR > 0 and vw >= 8) else 0
+        tT = 2 if (padT > 0 and vh >= 8) else 0
+        tB = 2 if (padB > 0 and vh >= 8) else 0
+        cw, ch = vw - tL - tR, vh - tT - tB
+        pL, pR = padL + tL, padR + tR
+        pT, pB = padT + tT, padB + tB
 
         g, n = [], 0
         def lab():
@@ -379,54 +373,54 @@ def src_graph(p, fill, inp="0:v", out="src"):
             n += 1
             return f"{out}m{n}"
 
-        orig, cur = lab(), lab()
-        g.append(f"[{inp}]split=2[{orig}][{cur}]")
-        if padL or padR:
-            parts = []
-            midW = vw - ovL - ovR
-            src = lab(); g.append(f"[{cur}]split=3[{src}a][{src}b][{src}c]")
-            if padL:
-                l = lab(); g.append(f"[{src}a]crop={padL + ovL}:ih:{insetX}:0,hflip[{l}]"); parts.append(l)
-            else:
-                g.append(f"[{src}a]nullsink")
-            c_h = lab(); g.append(f"[{src}b]crop={midW}:ih:{ovL}:0[{c_h}]"); parts.append(c_h)
-            if padR:
-                r = lab(); g.append(f"[{src}c]crop={padR + ovR}:ih:{vw - insetX - (padR + ovR)}:0,hflip[{r}]"); parts.append(r)
-            else:
-                g.append(f"[{src}c]nullsink")
-            cur = lab(); g.append("".join(f"[{p_}]" for p_ in parts) + f"hstack=inputs={len(parts)}[{cur}]")
-        if padT or padB:
-            parts = []
-            midH = vh - ovT - ovB
-            src = lab(); g.append(f"[{cur}]split=3[{src}a][{src}b][{src}c]")
-            if padT:
-                t = lab(); g.append(f"[{src}a]crop=iw:{padT + ovT}:0:{insetY},vflip[{t}]"); parts.append(t)
-            else:
-                g.append(f"[{src}a]nullsink")
-            c_v = lab(); g.append(f"[{src}b]crop=iw:{midH}:0:{ovT}[{c_v}]"); parts.append(c_v)
-            if padB:
-                b = lab(); g.append(f"[{src}c]crop=iw:{padB + ovB}:0:{vh - insetY - (padB + ovB)},vflip[{b}]"); parts.append(b)
-            else:
-                g.append(f"[{src}c]nullsink")
-            cur = lab(); g.append("".join(f"[{p_}]" for p_ in parts) + f"vstack=inputs={len(parts)}[{cur}]")
-        bg = lab(); g.append(f"[{cur}]pad={PW}:{PH}:0:0:black[{bg}]")
+        def axis_mirror(src_lbl, size, pa, pb, horiz):
+            pieces = []
+            if pa > 0:
+                na = (pa + size - 1) // size
+                for k in range(na, 0, -1):
+                    seg = pa - (k - 1) * size if k == na else size
+                    off = 0 if (k % 2 == 1) else (size - seg)
+                    pieces.append((seg, off, k % 2 == 1))
+            pieces.append((size, 0, False))
+            if pb > 0:
+                nb = (pb + size - 1) // size
+                for k in range(1, nb + 1):
+                    seg = pb - (k - 1) * size if k == nb else size
+                    off = (size - seg) if (k % 2 == 1) else 0
+                    pieces.append((seg, off, k % 2 == 1))
 
-        if ovL or ovR or ovT or ovB:
-            mw, mh = max(2, vw // 8), max(2, vh // 8)
-            big = "1e9"
-            dl = f"(X/{max(1.0, ovL / 8.0):.2f})" if ovL else big
-            dr = f"(({mw}-X)/{max(1.0, ovR / 8.0):.2f})" if ovR else big
-            dt = f"(Y/{max(1.0, ovT / 8.0):.2f})" if ovT else big
-            db = f"(({mh}-Y)/{max(1.0, ovB / 8.0):.2f})" if ovB else big
-            expr = f"st(0,clip(min(min({dl},{dr}),min({dt},{db})),0,1));255*ld(0)*ld(0)*(3-2*ld(0))"
-            mk, mv, mva = lab(), lab(), lab()
-            g.append(
-                f"color=c=black:s={mw}x{mh}:d=1,format=gray,geq=lum='{expr}',"
-                f"scale={vw}:{vh}:flags=bicubic,loop=loop=-1:size=1[{mk}]"
-            )
-            g.append(f"[{orig}]format=rgba[{mv}];[{mv}][{mk}]alphamerge[{mva}];[{bg}][{mva}]overlay={padL}:{padT}:shortest=1[{out}]")
+            sp_lbls = [lab() for _ in pieces]
+            g.append(f"[{src_lbl}]split={len(pieces)}" + "".join(f"[{s_}]" for s_ in sp_lbls))
+            joined = []
+            for s_lbl, (seg, off, do_flip) in zip(sp_lbls, pieces):
+                if seg == size and off == 0 and not do_flip:
+                    joined.append(s_lbl)
+                    continue
+                tl = lab()
+                if horiz:
+                    flt = f"crop={seg}:ih:{off}:0" + (",hflip" if do_flip else "")
+                else:
+                    flt = f"crop=iw:{seg}:0:{off}" + (",vflip" if do_flip else "")
+                g.append(f"[{s_lbl}]{flt}[{tl}]")
+                joined.append(tl)
+            res = lab()
+            stk = "hstack" if horiz else "vstack"
+            g.append("".join(f"[{j}]" for j in joined) + f"{stk}=inputs={len(joined)}[{res}]")
+            return res
+
+        cur = inp
+        if tL or tR or tT or tB:
+            trimmed = lab()
+            g.append(f"[{cur}]crop={cw}:{ch}:{tL}:{tT}[{trimmed}]")
+            cur = trimmed
+        if pL or pR:
+            cur = axis_mirror(cur, cw, pL, pR, True)
+        if pT or pB:
+            cur = axis_mirror(cur, ch, pT, pB, False)
+        if pL + cw + pR < PW or pT + ch + pB < PH:
+            g.append(f"[{cur}]pad={PW}:{PH}:0:0:black[{out}]")
         else:
-            g.append(f"[{orig}]nullsink;[{bg}]null[{out}]")
+            g.append(f"[{cur}]null[{out}]")
         return ";".join(g)
     if fill.startswith("image:"):
         # AI-made still backdrop (see aifill.py) behind the video; the video's edges are feathered into it

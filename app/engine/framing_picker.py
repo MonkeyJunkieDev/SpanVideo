@@ -1176,7 +1176,7 @@ HTML = r"""<!doctype html>
 
         <div class="card">
           <h2>5. Monitors &amp; Seamless Mirror Fill</h2>
-          <p>Calibrate dual/mixed monitors in <b>Monitors &amp; Calibration</b>. Using <b>Mirror fill</b> on wide space/horizon shots smoothly feathers a 5% edge blend so reflections fade naturally without visible lines.</p>
+          <p>Calibrate dual/mixed monitors in <b>Monitors &amp; Calibration</b>. Using <b>Mirror fill</b> on wide space/horizon shots cleanly mirrors adjacent image content pixel-for-pixel outward into any black space without overlap distortion.</p>
         </div>
       </div>
     </section>
@@ -1692,16 +1692,20 @@ function drawPreview(crops) {
     const imgW = (STATE.vw / c.cw) * dw, imgH = (STATE.vh / c.ch) * dh;
 
     if (STATE.mode === 'mirror') {
-      const inX = imgW * 0.01, inY = imgH * 0.01;
-      for (const tx of [-1, 0, 1]) {
-        for (const ty of [-1, 0, 1]) {
+      const txMaxL = Math.max(1, Math.ceil(padL / STATE.vw));
+      const txMaxR = Math.max(1, Math.ceil(padR / STATE.vw));
+      const tyMaxT = Math.max(1, Math.ceil(padT / STATE.vh));
+      const tyMaxB = Math.max(1, Math.ceil(padB / STATE.vh));
+      for (let tx = -txMaxL; tx <= txMaxR; tx++) {
+        for (let ty = -tyMaxT; ty <= tyMaxB; ty++) {
           if (tx === 0 && ty === 0) continue;
+          const flipX = Math.abs(tx) % 2 === 1;
+          const flipY = Math.abs(ty) % 2 === 1;
+          const x0 = imgX + tx * imgW;
+          const y0 = imgY + ty * imgH;
           ctx.save();
-          ctx.translate(
-            imgX + (tx === 0 ? 0 : (tx < 0 ? inX : 2 * imgW - inX)),
-            imgY + (ty === 0 ? 0 : (ty < 0 ? inY : 2 * imgH - inY))
-          );
-          ctx.scale(tx !== 0 ? -1 : 1, ty !== 0 ? -1 : 1);
+          ctx.translate(flipX ? x0 + imgW : x0, flipY ? y0 + imgH : y0);
+          ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
           ctx.drawImage(STATE.img, 0, 0, iw, ih, 0, 0, imgW, imgH);
           ctx.restore();
         }
@@ -1729,59 +1733,7 @@ function drawPreview(crops) {
 
     ctx.drawImage(STATE.img, imgX, imgY, imgW, imgH);
 
-    if (STATE.mode === 'mirror') {
-      const ovW = imgW * 0.05, ovH = imgH * 0.05;
-      const inW = iw * 0.01, inH = ih * 0.01;
-      const bands = 6;
-      if (padL > 0 && imgX > dx - ovW) {
-        for (let b = 0; b < bands; b++) {
-          const x0 = imgX + (ovW * b) / bands, w = ovW / bands;
-          ctx.save();
-          ctx.globalAlpha = 1 - (b + 0.5) / bands;
-          ctx.beginPath(); ctx.rect(x0, imgY, w + 0.5, imgH); ctx.clip();
-          ctx.translate(imgX + imgW * 0.01, imgY);
-          ctx.scale(-1, 1);
-          ctx.drawImage(STATE.img, inW, 0, iw - inW, ih, 0, 0, imgW, imgH);
-          ctx.restore();
-        }
-      }
-      if (padR > 0 && imgX + imgW < dx + dw + ovW) {
-        for (let b = 0; b < bands; b++) {
-          const x0 = imgX + imgW - (ovW * (b + 1)) / bands, w = ovW / bands;
-          ctx.save();
-          ctx.globalAlpha = 1 - (b + 0.5) / bands;
-          ctx.beginPath(); ctx.rect(x0, imgY, w + 0.5, imgH); ctx.clip();
-          ctx.translate(imgX + 2 * imgW - imgW * 0.01, imgY);
-          ctx.scale(-1, 1);
-          ctx.drawImage(STATE.img, 0, 0, iw - inW, ih, 0, 0, imgW, imgH);
-          ctx.restore();
-        }
-      }
-      if (padT > 0 && imgY > dy - ovH) {
-        for (let b = 0; b < bands; b++) {
-          const y0 = imgY + (ovH * b) / bands, h = ovH / bands;
-          ctx.save();
-          ctx.globalAlpha = 1 - (b + 0.5) / bands;
-          ctx.beginPath(); ctx.rect(imgX, y0, imgW, h + 0.5); ctx.clip();
-          ctx.translate(imgX, imgY + imgH * 0.01);
-          ctx.scale(1, -1);
-          ctx.drawImage(STATE.img, 0, inH, iw, ih - inH, 0, 0, imgW, imgH);
-          ctx.restore();
-        }
-      }
-      if (padB > 0 && imgY + imgH < dy + dh + ovH) {
-        for (let b = 0; b < bands; b++) {
-          const y0 = imgY + imgH - (ovH * (b + 1)) / bands, h = ovH / bands;
-          ctx.save();
-          ctx.globalAlpha = 1 - (b + 0.5) / bands;
-          ctx.beginPath(); ctx.rect(imgX, y0, imgW, h + 0.5); ctx.clip();
-          ctx.translate(imgX, imgY + 2 * imgH - imgH * 0.01);
-          ctx.scale(1, -1);
-          ctx.drawImage(STATE.img, 0, 0, iw, ih - inH, 0, 0, imgW, imgH);
-          ctx.restore();
-        }
-      }
-    } else if (STATE.mode === 'fade') {
+    if (STATE.mode === 'fade') {
       const fW = imgW * 0.15;
       const gL = ctx.createLinearGradient(imgX, 0, imgX + fW, 0);
       gL.addColorStop(0, 'rgba(0,0,0,1)'); gL.addColorStop(1, 'rgba(0,0,0,0)');
