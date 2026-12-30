@@ -720,6 +720,23 @@ def enrich_layout():
     }
 
 
+EDITOR_ONLY_BLOCKED = {
+    "/api/photos/apply",
+    "/api/photos/apply-slideshow",
+    "/api/playback/photo-slideshow",
+    "/api/playback/video-start",
+    "/api/playback/video-control",
+    "/api/playback/screensaver",
+    "/api/rgb/sync-now",
+    "/api/rgb/config",
+    "/api/rgb/override",
+}
+
+
+def is_editor_only():
+    return bool(sv.load_config().get("editor_only_mode", False))
+
+
 def public_config():
     cfg = sv.load_config()
     return {
@@ -731,6 +748,7 @@ def public_config():
         "videos_dir": get_videos_dir(),
         "static_photos_dir": get_static_dir(),
         "last_view": cfg.get("last_view", "photos"),
+        "editor_only_mode": bool(cfg.get("editor_only_mode", False)),
         "ai_provider": cfg.get("ai_provider", "none"),
         "ai_model": cfg.get("ai_model", ""),
         "has_api_key": bool(cfg.get("ai_api_key")),
@@ -821,7 +839,7 @@ HTML = r"""<!doctype html>
 <body>
 <header>
   <div class="brand">
-    <h1>SpanWallpaper Studio</h1>
+    <h1>SpanWallpaper Studio <span id="editorOnlyBadge" class="badge b-fr" style="display:none;vertical-align:middle;margin-left:6px;">Editor-Only Mode</span></h1>
     <div class="tabs">
       <button class="tab active" data-tab="photos" onclick="switchTopTab('photos', this)">Photos (Static)</button>
       <button class="tab" data-tab="videos" onclick="switchTopTab('videos', this)">Videos</button>
@@ -885,6 +903,7 @@ HTML = r"""<!doctype html>
         <button onclick="resetCenter()">Center</button>
         <button class="primary" id="btnSave" onclick="saveCurrent(false)" title="Save crop/position metadata only — no image/video duplicate created">Save Framing</button>
         <button class="good" id="btnRender" onclick="saveCurrent(true)">Save &amp; Render</button>
+        <button class="primary" id="btnDownloadPhoto" style="display:none" onclick="downloadCurrentPhoto()" title="Save framing, render resized _span.jpg, and download it to set manually in Windows Background settings">Download Resized</button>
         <button id="btnRenderAll" onclick="renderAllNew()">Render New / Edited</button>
         <button class="primary" id="btnApplyWall" style="display:none" onclick="applyWallpaperNow()" title="Render ONLY this photo and set it as a single non-rotating Windows Span wallpaper">Set Single Wallpaper</button>
         <button class="good" id="btnApplySlideshow" style="display:none" onclick="applySlideshowFolder()" title="Render any new/edited photos and set Spanned\ as your rotating Windows Span slideshow">Apply Folder as Slideshow</button>
@@ -1141,7 +1160,7 @@ HTML = r"""<!doctype html>
             </div>
             <button class="primary" onclick="detectLayout()">Detect &amp; Save Layout</button>
             <button onclick="generatePattern()">Generate Alignment Grid</button>
-            <button class="good" onclick="redoAllWallpapers()">Re-render Entire Library</button>
+            <button class="good" id="btnRedoAll" onclick="redoAllWallpapers()">Re-render Entire Library</button>
           </div>
           <div class="img-box" id="patternBox" style="display:none;">
             <span style="font-size:12px;color:var(--muted);">Alignment Pattern Preview (<code>pattern_spanned.png</code>)</span>
@@ -1204,30 +1223,41 @@ function zoomBounds() {
 }
 
 function syncViewUI() {
+  const ed = !!(STATE.config && STATE.config.editor_only_mode);
+  if (ed) STATE.view = 'photos';
   const isP = (STATE.view === 'photos');
+  const edBadge = document.getElementById('editorOnlyBadge');
+  if (edBadge) edBadge.style.display = ed ? '' : 'none';
+  ['videos', 'desktop', 'rgb'].forEach(t => {
+    const el = document.querySelector(`.tab[data-tab="${t}"]`);
+    if (el) el.style.display = ed ? 'none' : '';
+  });
   document.getElementById('folderBarLabel').textContent = isP ? 'Photos Folder' : 'Videos Folder';
   document.getElementById('folderInput').value = isP ? STATE.photoFolder : STATE.videoFolder;
   document.getElementById('btnOpenOut').textContent = 'Open Spanned';
   document.getElementById('btnResetDefaultPhotos').style.display = (isP && !STATE.isDefaultPhotos) ? '' : 'none';
-  document.getElementById('btnResetLively').style.display = (!isP && !STATE.isLively) ? '' : 'none';
+  document.getElementById('btnResetLively').style.display = (!ed && !isP && !STATE.isLively) ? '' : 'none';
   document.getElementById('btnCleanPhotos').style.display = isP ? '' : 'none';
   document.getElementById('btnWinBg').style.display = isP ? '' : 'none';
   document.getElementById('timeCtrl').style.display = isP ? 'none' : '';
   document.getElementById('btnFillBoth').style.display = isP ? '' : 'none';
   document.getElementById('btnFitWhole').style.display = isP ? '' : 'none';
-  document.getElementById('btnApplyWall').style.display = isP ? '' : 'none';
-  document.getElementById('btnApplySlideshow').style.display = isP ? '' : 'none';
-  document.getElementById('btnPlayVideo').style.display = isP ? 'none' : '';
-  document.getElementById('btnStartVidRot').style.display = isP ? 'none' : '';
+  document.getElementById('btnDownloadPhoto').style.display = isP ? '' : 'none';
+  document.getElementById('btnApplyWall').style.display = (isP && !ed) ? '' : 'none';
+  document.getElementById('btnApplySlideshow').style.display = (isP && !ed) ? '' : 'none';
+  document.getElementById('btnPlayVideo').style.display = (!isP && !ed) ? '' : 'none';
+  document.getElementById('btnStartVidRot').style.display = (!isP && !ed) ? '' : 'none';
   document.getElementById('btnRenderAll').textContent = 'Render New / Edited';
-  document.getElementById('btnArchive').style.display = (!isP && STATE.isLively) ? '' : 'none';
+  document.getElementById('btnArchive').style.display = (!ed && !isP && STATE.isLively) ? '' : 'none';
+  const redoBtn = document.getElementById('btnRedoAll');
+  if (redoBtn) redoBtn.style.display = ed ? 'none' : '';
   const aiTab = document.querySelector('.tab[data-tab="aifill"]');
-  if (aiTab) aiTab.style.display = (!isP && STATE.isLively) ? '' : 'none';
-  if ((isP || !STATE.isLively) && document.getElementById('tab-aifill').classList.contains('active')) {
+  if (aiTab) aiTab.style.display = (!ed && !isP && STATE.isLively) ? '' : 'none';
+  if ((ed || isP || !STATE.isLively) && document.getElementById('tab-aifill').classList.contains('active')) {
     switchTab('framing', document.querySelector(`.tab[data-tab="${STATE.view}"]`));
   }
   const aiOpt = document.querySelector('#mode option[value="ai"]');
-  if (aiOpt) aiOpt.style.display = (!isP && STATE.isLively) ? '' : 'none';
+  if (aiOpt) aiOpt.style.display = (!ed && !isP && STATE.isLively) ? '' : 'none';
   const zb = zoomBounds();
   const zEl = document.getElementById('zoom');
   zEl.min = String(zb.min);
@@ -1236,11 +1266,13 @@ function syncViewUI() {
 }
 
 async function switchTopTab(view, btn) {
+  if (view === 'videos' && STATE.config && STATE.config.editor_only_mode) return;
   switchTab('framing', btn || document.querySelector(`.tab[data-tab="${view}"]`));
   await switchView(view);
 }
 
 async function switchView(view) {
+  if (view === 'videos' && STATE.config && STATE.config.editor_only_mode) return;
   if (STATE.view === view && STATE.layout) return;
   STATE.view = view;
   STATE.cur = null;
@@ -1282,17 +1314,19 @@ async function openFolder(which) {
 }
 
 async function init() {
+  try {
+    const r = await fetch('/api/init');
+    const d = await r.json();
+    STATE.config = d.config || {};
+  } catch { STATE.config = {}; }
   const params = new URLSearchParams(window.location.search);
   const vParam = params.get('view');
-  if (vParam === 'photos' || vParam === 'videos') {
+  if (STATE.config.editor_only_mode) {
+    STATE.view = 'photos';
+  } else if (vParam === 'photos' || vParam === 'videos') {
     STATE.view = vParam;
   } else {
-    try {
-      const r = await fetch('/api/init');
-      const d = await r.json();
-      STATE.config = d.config || {};
-      STATE.view = (STATE.config.last_view === 'videos') ? 'videos' : 'photos';
-    } catch { STATE.view = 'photos'; }
+    STATE.view = (STATE.config.last_view === 'videos') ? 'videos' : 'photos';
   }
   switchTab('framing', document.querySelector(`.tab[data-tab="${STATE.view}"]`));
   syncViewUI();
@@ -1315,6 +1349,7 @@ async function refreshAll() {
     STATE.photoFolder = d.folder || '';
     STATE.isDefaultPhotos = (d.is_default !== false);
     STATE.items = d.items || [];
+    if (d.config) STATE.config = d.config;
     document.getElementById('folderInput').value = STATE.photoFolder;
   } else {
     const q = STATE.videoFolder ? `?folder=${encodeURIComponent(STATE.videoFolder)}` : '';
@@ -2064,6 +2099,39 @@ async function saveCurrent(alsoRender) {
   else { setStatus(data.message || 'Done!', 'ok'); await refreshAll(); }
 }
 
+async function downloadCurrentPhoto() {
+  if (!STATE.cur || STATE.view !== 'photos') return;
+  const name = STATE.cur.name;
+  const payload = {
+    name, mode: STATE.mode,
+    main_window: `${STATE.x0.toFixed(4)},${STATE.y0.toFixed(4)},${STATE.w.toFixed(4)}`,
+    folder: activeFolder()
+  };
+  setStatus(`Rendering & preparing ${name}_span.jpg for download...`);
+  const { ok, data } = await postJson('/api/photos/render', payload);
+  if (!ok || !data.ok) {
+    setStatus('Error: ' + (data.error || 'Render failed'), 'err');
+    return;
+  }
+  await refreshAll();
+  const dlUrl = `/api/photos/download?folder=${encodeURIComponent(activeFolder())}&name=${encodeURIComponent(name)}&t=${Date.now()}`;
+  const resp = await fetch(dlUrl);
+  if (!resp.ok) {
+    setStatus('Error downloading resized file.', 'err');
+    return;
+  }
+  const blob = await resp.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = `${name}_span.jpg`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+  setStatus(`Downloaded ${name}_span.jpg! Set it as Span in Windows Background settings.`, 'ok');
+}
+
 async function renderAllNew() {
   if (STATE.view === 'photos') {
     setStatus('Rendering new & edited photos...');
@@ -2360,7 +2428,44 @@ class Handler(BaseHTTPRequestHandler):
                 "is_default": is_default_photos_dir(folder),
                 "spanned_dir": static_spanned_dir(folder),
                 "items": list_static_photos(folder),
+                "config": public_config(),
             })
+            return
+        if u.path == "/api/photos/download":
+            qs = urllib.parse.parse_qs(u.query)
+            folder = (qs.get("folder") or [get_static_dir()])[0].strip()
+            name = (qs.get("name") or [""])[0]
+            src = find_static_photo(folder, name)
+            if not src:
+                self.send_error(404, "Image not found")
+                return
+            out_dir = static_spanned_dir(folder)
+            out = os.path.join(out_dir, f"{name}_span.jpg")
+            fr = load_static_framing(folder)
+            rstate = load_static_render_state(folder)
+            entry = fr.get(name)
+            if (not os.path.isfile(out)) or _is_static_stale(folder, name, src, out, fr, rstate):
+                mode = (entry or {}).get("fill", "plain")
+                mwin = (entry or {}).get("main_window")
+                rc, _p, err = sv.render_image(
+                    src, out, fit="cover",
+                    fill=("black" if mode == "plain" else mode),
+                    main_window=(None if mode == "plain" else mwin),
+                )
+                if rc != 0 or not os.path.isfile(out):
+                    self.send_error(500, err or "Render failed")
+                    return
+                rstate[name] = _static_sig(src, entry)
+                save_static_render_state(folder, rstate)
+            safe_name = os.path.basename(f"{name}_span.jpg").replace('"', "").replace("\r", "").replace("\n", "")
+            with open(out, "rb") as f:
+                raw = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self._write_all(raw)
             return
         if u.path == "/api/playback/state":
             self._send_json({"ok": True, "state": ve.load_state(), "engine": ve.get_status(), "active_photo": get_cached_wallpaper_name()})
@@ -2476,6 +2581,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         ln = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+
+        if is_editor_only() and u.path in EDITOR_ONLY_BLOCKED:
+            self._send_json({"ok": False, "error": "Disabled in Editor-Only mode (wallpapers and RGB are managed manually)."}, 403)
+            return
 
         try:
             if u.path == "/api/view":
@@ -3163,7 +3272,9 @@ def main():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     srv.daemon_threads = True
     port = srv.server_address[1]
-    if "--videos" in sys.argv:
+    if is_editor_only():
+        view = "photos"
+    elif "--videos" in sys.argv:
         view = "videos"
     elif "--photos" in sys.argv:
         view = "photos"
