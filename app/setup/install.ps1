@@ -1,24 +1,20 @@
 <#
 .SYNOPSIS
-Installs SpanWallpaper Studio (and optional Desktop Automation / RGB Sync extras) on Windows.
+Installs SpanWallpaper Studio on Windows.
 
 .DESCRIPTION
-Default installs the physical-span photo & video engine, built-in mpv video wallpaper player,
+Installs the physical-span photo & video engine, built-in mpv video wallpaper player,
 and SpanWallpaper Studio desktop app.
-Use -CreateDesktopShortcut, -WithDesktopAutomation, -WithRgbSync, or -All to enable optional extras.
+Use -CreateDesktopShortcut to add a Desktop shortcut.
 #>
 param(
     [string]$InstallDir = (Join-Path $env:USERPROFILE "WallpaperSuite"),
     [string]$LibraryDir = "",
     [switch]$CreateDesktopShortcut,
-    [switch]$WithDesktopAutomation,
-    [switch]$WithRgbSync,
-    [switch]$All,
     [switch]$SkipWinget
 )
 
 $ErrorActionPreference = 'Stop'
-if ($All) { $WithDesktopAutomation = $true; $WithRgbSync = $true }
 $AppRoot = Split-Path $PSScriptRoot -Parent
 
 Write-Host "=== SpanWallpaper Studio Installer ===" -ForegroundColor Cyan
@@ -77,7 +73,7 @@ if (-not (Test-Path -LiteralPath $cfgPath)) {
 
 $studioCmd = @"
 @echo off
-rem Opens SpanWallpaper Studio (Photos, Videos, Desktop & Screensaver, RGB Lighting, Monitors & Calibration).
+rem Opens SpanWallpaper Studio (Photos, Videos, Desktop & Screensaver, Monitors & Calibration).
 set "SCRIPT=%~dp0spanvideo\framing_picker.py"
 where pythonw >nul 2>&1
 if not errorlevel 1 (
@@ -103,45 +99,6 @@ if ($CreateDesktopShortcut) {
         $sc.Save()
         Write-Host "Created Desktop shortcut: SpanWallpaper Studio.lnk"
     }
-}
-
-# 4. Optional Desktop Automation (AutoHotkey v2: hotkeys, synced screensaver, video auto-start, RGB watcher)
-if ($WithDesktopAutomation) {
-    Copy-Item (Join-Path $AppRoot "extras\desktop-automation\screensaver.ahk") "$InstallDir\scripts\screensaver.ahk" -Force
-    $ahkExe = Get-Command AutoHotkey64_UIA.exe, AutoHotkey64.exe, AutoHotkey.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
-    if (-not $ahkExe -and (Test-Path "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64_UIA.exe")) {
-        $ahkExe = "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64_UIA.exe"
-    }
-    if (-not $ahkExe -and (Test-Path "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64.exe")) {
-        $ahkExe = "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64.exe"
-    }
-    if ($ahkExe) {
-        $startup = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
-        $wsh = New-Object -ComObject WScript.Shell
-        $sc = $wsh.CreateShortcut((Join-Path $startup "screensaver.ahk.lnk"))
-        $sc.TargetPath = $ahkExe
-        $sc.Arguments = "`"$InstallDir\scripts\screensaver.ahk`""
-        $sc.WorkingDirectory = "$InstallDir\scripts"
-        $sc.Save()
-        Write-Host "Created Startup shortcut for screensaver.ahk."
-    } else {
-        Write-Warning "AutoHotkey v2 not found. Install AutoHotkey v2 and run $InstallDir\scripts\screensaver.ahk."
-    }
-}
-
-# 5. Optional Wallpaper-synced RGB
-if ($WithRgbSync) {
-    New-Item -ItemType Directory -Force "$InstallDir\rgb\OpenRGB\config" | Out-Null
-    foreach ($f in @("rgb-sync.ps1", "RgbHid.cs")) {
-        Copy-Item (Join-Path $AppRoot "extras\rgb-sync\$f") "$InstallDir\rgb\$f" -Force
-    }
-    if (-not (Test-Path "$InstallDir\rgb\OpenRGB\config\OpenRGB.json")) {
-        Copy-Item (Join-Path $AppRoot "extras\rgb-sync\OpenRGB.example.json") "$InstallDir\rgb\OpenRGB\config\OpenRGB.json" -Force
-    }
-    $dllOut = "$InstallDir\rgb\RgbHid.dll"
-    Write-Host "Compiling RgbHid.dll from RgbHid.cs..."
-    Add-Type -TypeDefinition (Get-Content "$InstallDir\rgb\RgbHid.cs" -Raw) -OutputAssembly $dllOut
-    Write-Host "Compiled $dllOut"
 }
 
 Write-Host ""

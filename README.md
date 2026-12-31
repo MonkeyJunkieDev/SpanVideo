@@ -1,10 +1,10 @@
 # SpanWallpaper Studio (SpanVideo)
 
-**Physically aligned multi-monitor photo & video wallpapers for Windows — with a built-in lightweight `mpv` wallpaper & screensaver engine, seamless Mirror framing, Desktop & Screensaver controls, and PC RGB sync.**
+**Physically aligned multi-monitor photo & video wallpapers for Windows — with a built-in lightweight `mpv` wallpaper & screensaver engine, seamless Mirror framing, and Desktop & Screensaver controls.**
 
 Windows normally scales spanned wallpapers by raw pixel count instead of real-world monitor size and desk height. Mixing monitor sizes or orientations (for example, a horizontal main screen + a vertical side monitor) makes lines step up/down and break across bezels.
 
-**SpanWallpaper Studio** combines physical-space alignment inspired by [Spanright](https://github.com/andresjmorales/spanright) with **FFmpeg** (`hevc_amf` / `hevc_nvenc` / `libx265` / high-res JPG) and a built-in **`mpv` (`D3D11`)** desktop & screensaver engine—giving you full control over framing, transitions, VRAM usage, Windows slideshows, screensavers, and RGB lighting without needing third-party wallpaper apps.
+**SpanWallpaper Studio** combines physical-space alignment inspired by [Spanright](https://github.com/andresjmorales/spanright) with **FFmpeg** (`hevc_amf` / `hevc_nvenc` / `libx265` / high-res JPG) and a built-in **`mpv` (`D3D11`)** desktop & screensaver engine—giving you full control over framing, transitions, VRAM usage, Windows slideshows, and screensavers without needing third-party wallpaper apps.
 
 ---
 
@@ -12,10 +12,10 @@ Windows normally scales spanned wallpapers by raw pixel count instead of real-wo
 
 | Item in Main Folder | What It Does | When to Click It |
 |---|---|---|
-| **`Setup SpanWallpaper.cmd`** | Opens the **SpanWallpaper Studio Setup** GUI (installs Python, FFmpeg, and portable `mpv` via `winget`, sets up folders, creates a Desktop shortcut, installs optional automation/RGB extras, or uninstalls cleanly) | **First-time setup**, updates, or changing optional extras |
-| **`Launch SpanWallpaper Studio.cmd`** | Opens the **SpanWallpaper Studio** web app (Photos, Videos, Desktop & Screensaver, RGB Lighting, Monitors & Calibration) | **Everyday use** |
+| **`Setup SpanWallpaper.cmd`** | Opens the **SpanWallpaper Studio Setup** GUI (installs Python, FFmpeg, and portable `mpv` via `winget`, sets up folders, creates a Desktop shortcut, or uninstalls cleanly) | **First-time setup** or updates |
+| **`Launch SpanWallpaper Studio.cmd`** | Opens the **SpanWallpaper Studio** web app (Photos, Videos, Desktop & Screensaver, Monitors & Calibration) | **Everyday use** |
 | **`README.md`** | Step-by-step guide | Whenever you need instructions |
-| **`app\`** | Core engine (`spanvideo.py`, `framing_picker.py`, `video_engine.py`, `aifill.py`), setup wizard, and optional extras | Handled automatically by Studio & Setup |
+| **`app\`** | Core engine (`spanvideo.py`, `framing_picker.py`, `video_engine.py`, `aifill.py`) and setup wizard | Handled automatically by Studio & Setup |
 
 ---
 
@@ -33,7 +33,7 @@ Windows normally scales spanned wallpapers by raw pixel count instead of real-wo
    - Your library uses paired folders under `wallpapers\`:
      - `photos\originals\` and `photos\spanned\`
      - `videos\originals\`, `videos\spanned\`, and `videos\ai-fill\`
-3. *(Optional)* Enable **Desktop Automation** (AutoHotkey v2 hotkeys, idle screensaver, RGB watcher) or **Wallpaper-Synced PC RGB**, then click **Install / Update**.
+3. Click **Install / Update**.
 4. Click **Launch Studio** (or open `<InstallDir>\SpanWallpaper Studio.cmd`).
 
 ---
@@ -57,13 +57,6 @@ Windows normally scales spanned wallpapers by raw pixel count instead of real-wo
   - Swaps videos seamlessly over a local named pipe without spawning new player processes, automatically pauses when fullscreen apps/games run (releasing VRAM for games), and recovers cleanly if Explorer restarts.
 - **Synced Screensaver:** Enable, adjust timeout, and test a fullscreen screensaver that matches whatever is on your desktop (matching static photo/slideshow or live `mpv` video loop).
 
-### 4. RGB Lighting (`app\extras\rgb-sync`)
-- Samples the active photo or playing video wallpaper weighted toward your main monitor in `layout.json` and syncs G.Skill/ENE DRAM (via OpenRGB), NuPhy Kick75 USB keyboard, and MSI Mystic Light headers.
-- Adjust **Pastel Strength**, set the monochrome **Fallback Colour** (used when scenes are mostly black/grey/white), preview extracted palettes live, or save per-wallpaper colour overrides right inside Studio.
-
-### 5. Optional Desktop Automation (`app\extras\desktop-automation`)
-- AutoHotkey v2 helper (`screensaver.ahk`) with `Win+Home` synced screensaver, `Win+Shift+Home` sleep, `Win+PgUp` next photo/video, `Win+PgDn` pause/resume video rotation, Core Audio keep-awake during calls/media, and automatic RGB sync on changes.
-
 ---
 
 ## Credits & Acknowledgements
@@ -71,7 +64,6 @@ Windows normally scales spanned wallpapers by raw pixel count instead of real-wo
 - **[Spanright](https://github.com/andresjmorales/spanright)** (MIT License) by Andres J. Morales — physical desk coordinate and PPI alignment concept.
 - **[mpv](https://mpv.io/)** — hardware-accelerated playback for desktop video wallpapers and screensavers.
 - **[FFmpeg](https://ffmpeg.org/)** — probing, filtering, seamless mirror blending, and HEVC/JPG encoding.
-- **[OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB)** — open-source SMBus DRAM lighting control used by the optional RGB sync module.
 
 ---
 

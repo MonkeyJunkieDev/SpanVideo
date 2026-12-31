@@ -41,7 +41,7 @@ $lblTitle.AutoSize = $true
 $form.Controls.Add($lblTitle)
 
 $lblSub = New-Object System.Windows.Forms.Label
-$lblSub.Text = "Install or update SpanWallpaper Studio (photos, built-in mpv videos, synced screensavers, and RGB)."
+$lblSub.Text = "Install or update SpanWallpaper Studio (photos, built-in mpv videos, and synced screensavers)."
 $lblSub.ForeColor = $cMuted
 $lblSub.Location = New-Object System.Drawing.Point(22, 46)
 $lblSub.AutoSize = $true
@@ -125,7 +125,7 @@ $btnBrowseLib.Add_Click({
 # Features Group
 $pnlOpts = New-Object System.Windows.Forms.Panel
 $pnlOpts.Location = New-Object System.Drawing.Point(20, 204)
-$pnlOpts.Size = New-Object System.Drawing.Size(644, 126)
+$pnlOpts.Size = New-Object System.Drawing.Size(644, 72)
 $pnlOpts.BackColor = $cPanel
 $pnlOpts.Anchor = "Top,Left,Right"
 $form.Controls.Add($pnlOpts)
@@ -144,20 +144,6 @@ $chkDesktop.Checked = $true
 $chkDesktop.Location = New-Object System.Drawing.Point(14, 40)
 $chkDesktop.AutoSize = $true
 $pnlOpts.Controls.Add($chkDesktop)
-
-$chkAuto = New-Object System.Windows.Forms.CheckBox
-$chkAuto.Text = "Optional: Desktop Automation (synced screensaver, hotkeys, RGB watcher — AutoHotkey v2)"
-$chkAuto.Checked = $false
-$chkAuto.Location = New-Object System.Drawing.Point(14, 68)
-$chkAuto.AutoSize = $true
-$pnlOpts.Controls.Add($chkAuto)
-
-$chkRgb = New-Object System.Windows.Forms.CheckBox
-$chkRgb.Text = "Optional: Wallpaper-Synced PC RGB (MSI Mystic Light, G.Skill RAM, NuPhy Kick75)"
-$chkRgb.Checked = $false
-$chkRgb.Location = New-Object System.Drawing.Point(14, 96)
-$chkRgb.AutoSize = $true
-$pnlOpts.Controls.Add($chkRgb)
 
 # Log Box
 $txtLog = New-Object System.Windows.Forms.TextBox
@@ -290,8 +276,6 @@ function Start-ScriptAsync([string]$title, [string]$scriptPath, [string[]]$argLi
 $btnInstall.Add_Click({
     $args = @("-InstallDir", $txtInst.Text.Trim(), "-LibraryDir", $txtLib.Text.Trim())
     if ($chkDesktop.Checked) { $args += "-CreateDesktopShortcut" }
-    if ($chkAuto.Checked)    { $args += "-WithDesktopAutomation" }
-    if ($chkRgb.Checked)     { $args += "-WithRgbSync" }
     Start-ScriptAsync "Install / Update" (Join-Path $PSScriptRoot "install.ps1") $args
 })
 

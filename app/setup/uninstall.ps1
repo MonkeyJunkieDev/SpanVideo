@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Cleanly uninstalls SpanWallpaper Studio and optional automation/RGB tasks without deleting your wallpapers.
+Cleanly uninstalls SpanWallpaper Studio without deleting your wallpapers.
 #>
 param(
     [string]$InstallDir = (Join-Path $env:USERPROFILE "WallpaperSuite"),
